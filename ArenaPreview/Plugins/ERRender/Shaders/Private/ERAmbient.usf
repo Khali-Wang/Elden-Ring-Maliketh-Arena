@@ -1,0 +1,74 @@
+// ER ambient composite (GXLightDeferredAO + CmbAlbedo/Composite), ART001 U2.
+// SceneColor += K * PreExposure * (Irr*AO*Base*(1-Metal)*(1+w) + Spec*AO*(F0*A+B)); A,B from ER's captured ambient BRDF LUT.
+// w = ER wrap (RT1.z): MSM_SUBSURFACE CustomData.a (MT-L SP-001), else 0.
+#include "/Engine/Private/Common.ush"
+#include "/Engine/Private/DeferredShadingCommon.ush"
+#include "ERFoliage.ush"
+
+float4 FallbackIrradiance;
+float K;
+float DiffuseScale;
+float SpecularScale;
+float SunGlossScale;
+int DebugView;
+int bHasRegions;
+int bUseSSAO;
+int bERSSAO;
+Texture2D ERSSAOTexture;
+Texture2D RegionSpec;
+Texture2D RegionIrr;
+Texture2D BrdfLut;
+SamplerState LutSampler;
+
+void MainPS(float4 SvPosition : SV_POSITION, out float4 OutColor : SV_Target0)
+{
+	const float2 BufferUV = SvPositionToBufferUV(SvPosition);
+	FGBufferData GB = GetGBufferData(BufferUV, false);
+	OutColor = 0;
+	if ((GB.ShadingModelID == SHADINGMODELID_UNLIT || GB.Depth > 1e8) && DebugView != 13)
+	{
+		return;
+	}
+	const float SSAO = (!bUseSSAO || ERIsFoliage(GB)) ? 1 : (bERSSAO ? ERSSAOTexture.Load(int3(SvPosition.xy, 0)).r : SceneTexturesStruct.ScreenSpaceAOTexture.SampleLevel(SceneTexturesStruct_ScreenSpaceAOTextureSampler, BufferUV, 0).r);
+	const float AO = min(SSAO, GB.GBufferAO);
+	if (DebugView == 5) { OutColor = float4(SSAO, GB.GBufferAO, 0, 1); return; }
+	if (DebugView == 13)
+	{
+		const uint Stencil = SceneTexturesStruct.CustomStencilTexture.Load(int3(SvPosition.xy, 0)) STENCIL_COMPONENT_SWIZZLE;
+		OutColor = float4(Stencil == 7 ? 1 : 0, Stencil / 255.0, GB.CustomDepth < 1e8 ? 1 : 0, 1);
+		return;
+	}
+	if (DebugView == 8) { OutColor = float4(GB.BaseColor, 1); return; }
+	if (DebugView == 9) { OutColor = float4(GB.Metallic, saturate(Square((1 - GB.Roughness) / 0.95) / SunGlossScale), GB.GBufferAO, 1); return; }
+
+	float3 Irr = FallbackIrradiance.rgb;
+	float3 Spec = 0;
+	float Coverage = 0;
+	if (bHasRegions)
+	{
+		const int2 P = int2(SvPosition.xy);
+		const float4 S = RegionSpec.Load(int3(P, 0));
+		const float4 E = RegionIrr.Load(int3(P, 0));
+		Irr = E.rgb; Spec = S.rgb; Coverage = E.a;
+	}
+	if (DebugView == 4) { OutColor = float4(Coverage, Coverage, Coverage, 1); return; }
+	if (DebugView == 6) { OutColor = float4(Irr * K * View.PreExposure, 1); return; }
+	if (DebugView == 7) { OutColor = float4(Spec * K * View.PreExposure, 1); return; }
+
+	const float3 TW = mul(float4(SvPositionToScreenPosition(SvPosition).xy * GB.Depth, GB.Depth, 1), View.ScreenToTranslatedWorld).xyz;
+	const float3 V = normalize(View.TranslatedWorldCameraOrigin - TW);
+	const float NoV = saturate(abs(dot(normalize(GB.WorldNormal), V)));
+	const float Gloss = saturate(Square((1 - GB.Roughness) / 0.95) / SunGlossScale);
+	const float2 AB = BrdfLut.SampleLevel(LutSampler, float2(NoV, Gloss), 0).rg;
+	const float3 F0 = lerp(0.04, GB.BaseColor, GB.Metallic);
+
+	// ER's ambient (GXLightDeferredAOWithSsr: SV0 = ao * irradiance) has no wrap term at all; procedural grass follows ER exactly
+	// (EM-001 11-21). Other wrap materials keep the old (1 + w) until they are re-checked (backlog N29).
+	const float Wrap = (GB.ShadingModelID == SHADINGMODELID_SUBSURFACE && !ERIsGrass(GB)) ? saturate(GB.CustomData.a) : 0;
+	const float3 Diffuse = Irr * AO * GB.BaseColor * (1.0 - GB.Metallic) * (1.0 + Wrap) * DiffuseScale;
+	const float3 Specular = Spec * AO * (F0 * AB.x + AB.y) * SpecularScale;
+	const float Scale = K * View.PreExposure;
+	if (DebugView == 2) { OutColor = float4(Diffuse * Scale, 1); return; }
+	if (DebugView == 3) { OutColor = float4(Specular * Scale, 1); return; }
+	OutColor = float4((Diffuse + Specular) * Scale, 1);
+}

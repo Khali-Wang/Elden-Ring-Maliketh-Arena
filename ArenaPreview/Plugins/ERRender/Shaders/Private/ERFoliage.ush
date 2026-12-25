@@ -1,0 +1,16 @@
+// SpeedTree foliage marker (EM-001, 2026-11-07): every M_VG_SpeedTree_* master writes Specular = 127/255; all other masters
+// write 0.5 (byte 128). Foliage pixels skip ER SSAO (its screen-space occlusion goes to 0 inside dense crowns and turned whole
+// leaf clusters black; the original game shows no such clusters) and keep only the material AO.
+#pragma once
+
+bool ERIsFoliage(FGBufferData GB)
+{
+	return abs(GB.Specular - 127.0 / 255.0) < 0.5 / 255.0;
+}
+
+// Procedural grass marker (EM-001 grass sun, 2026-11-21): the four M_MTL_MAMSN_V_Grass2* masters write Specular = 126/255.
+// Their sun lighting is re-shaped to ER's wrap lobe in AODirectPS (ERSSAO.usf).
+bool ERIsGrass(FGBufferData GB)
+{
+	return abs(GB.Specular - 126.0 / 255.0) < 0.5 / 255.0;
+}

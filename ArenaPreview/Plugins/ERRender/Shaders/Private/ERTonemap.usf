@@ -1,0 +1,146 @@
+// ER post chain (ART001 U2c, u2/post/er_post.json): auto-exposure metering, Reinhard-ex tone curve, vignette,
+// 16^3 colour grading LUT, chromatic aberration, SDR display gamma. Input: UE scene colour (pre-exposed, cd/m2 * PreExposure).
+// v1: adaptation converged each frame (A = T); no bloom/glow glare.
+#include "/Engine/Private/Common.ush"
+#include "/Engine/Private/ScreenPass.ush"
+
+Texture2D SceneColorTexture;
+SamplerState SceneColorSampler;
+SCREEN_PASS_TEXTURE_VIEWPORT(Input)
+float InvK;					// 1/K: cd/m2 -> ER game units
+
+// ---------------------------------------------------------------- metering: 64x64 cells, (mean16 * w, w)
+float2 CenterWeight;		// (CW, CW*H/W)
+float4 TapOffsets[16];	// xy (16-byte array stride)
+
+float MeterTap(float2 UV)
+{
+	// ER meters a 2x2-box half-res copy with bilinear taps (= 4x4 full-res box): 4 bilinear taps at +-1 px
+	const float2 P = Input_ExtentInverse;
+	float3 C = 0;
+	C += SceneColorTexture.SampleLevel(SceneColorSampler, UV + float2(-1, -1) * P, 0).rgb;
+	C += SceneColorTexture.SampleLevel(SceneColorSampler, UV + float2( 1, -1) * P, 0).rgb;
+	C += SceneColorTexture.SampleLevel(SceneColorSampler, UV + float2(-1,  1) * P, 0).rgb;
+	C += SceneColorTexture.SampleLevel(SceneColorSampler, UV + float2( 1,  1) * P, 0).rgb;
+	const float Y = dot(C * 0.25 * View.OneOverPreExposure * InvK, float3(0.299, 0.587, 0.114));
+	const float L = log2(Y + 1e-5) + 20;
+	return (isnan(L) || isinf(L)) ? 0 : L;
+}
+
+void MeterPS(float4 SvPosition : SV_POSITION, out float4 OutColor : SV_Target0)
+{
+	const float2 Cell = (floor(SvPosition.xy) + 0.5) / 64.0;
+	float Sum = 0;
+	UNROLL for (int i = 0; i < 16; ++i)
+	{
+		const float2 UV = Input_UVViewportMin + (Cell + TapOffsets[i].xy) * Input_UVViewportSize;
+		Sum += MeterTap(clamp(UV, Input_UVViewportBilinearMin, Input_UVViewportBilinearMax));
+	}
+	const float R = length((2 * Cell - 1) * CenterWeight);
+	const float W = 1 - pow(1 - exp2(-R), 3);
+	OutColor = float4(Sum / 16 * W, W, 0, 0);
+}
+
+// ---------------------------------------------------------------- exposure: S = 2^(Exposure - k*clamp(a, min, max))
+Texture2D MeterTexture;
+float MiddleGray;
+float ExposureBase;
+float ExposureK;
+float AdaptMin;
+float AdaptMax;
+float FixedSceneLumScale;	// > 0: validation override
+Texture2D PrevAdaptTexture;	// previous frame output: .g = adapted A (+20 biased log2)
+int bHasPrevAdapt;
+float AdaptDt;
+float LightAdaptSpeed;
+float DarkAdaptSpeed;
+
+void ExposurePS(float4 SvPosition : SV_POSITION, out float4 OutColor : SV_Target0)
+{
+	float2 Acc = 0;
+	for (int y = 0; y < 64; ++y)
+	{
+		for (int x = 0; x < 64; ++x)
+		{
+			Acc += MeterTexture.Load(int3(x, y, 0)).rg;
+		}
+	}
+	const float T = Acc.x / max(Acc.y, 1e-6) - MiddleGray;	// +20 biased log2 (ER target)
+	// ER AdaptedLuminance: A += (T - A) * (1 - 10^-(speed*dt)), no clamp; first frame / no history: converged
+	float Ab = T;
+	if (bHasPrevAdapt)
+	{
+		const float Prev = PrevAdaptTexture.Load(int3(0, 0, 0)).g;
+		const float Sp = (T > Prev ? LightAdaptSpeed : DarkAdaptSpeed) * AdaptDt;
+		Ab = (isnan(Prev) || isinf(Prev)) ? T : Prev + (T - Prev) * (1 - pow(10.0, -Sp));
+	}
+	const float A = Ab - 20;
+	const float S = FixedSceneLumScale > 0 ? FixedSceneLumScale : exp2(ExposureBase - ExposureK * clamp(A, AdaptMin, AdaptMax));
+	OutColor = float4(S, Ab, T - 20 + MiddleGray, 0);
+}
+
+// ---------------------------------------------------------------- tone map
+Texture2D ExposureTexture;
+Texture3D LutTexture;
+SamplerState LutSampler;
+float ReinhardContrast;
+// ER g_mtxColorMultiplyer rows (GPARAM ColorH/S/V, ColorScale), identity by default (WE-003)
+float4 ColorMatrix0;
+float4 ColorMatrix1;
+float4 ColorMatrix2;
+float4 VignetteParam;		// (aspect/(1+Shape), 1+Shape, Power/Range, -1/3)
+float4 ChromaticRG;			// R offset xy, G offset zw
+float2 ChromaticB;
+float DisplayGamma;			// 0.84615 = 2.2/2.6
+int bApplyLut;
+int bGlow;
+int DebugView;
+Texture2D GlowTexture;	// ER units (pre-exposure free), half res over the input viewport
+int bBloom;
+float BloomWeight;
+Texture2D BloomTexture;	// ER bloom chain (exposed units, already x S), covers the input viewport (LD-004)
+int bShafts;
+Texture2D ShaftTexture;	// ER screen-space light shafts (exposed units), covers the input viewport (LD-004)
+float4 Veil;				// SOW map presence cloud veil: rgb display-encoded cloud colour, a = cover (0 = off)
+
+float3 ToneMapAt(float2 UV, float S)
+{
+	const float2 SceneUV = Input_UVViewportMin + UV * Input_UVViewportSize;
+	const float3 HDR = SceneColorTexture.SampleLevel(SceneColorSampler, clamp(SceneUV, Input_UVViewportBilinearMin, Input_UVViewportBilinearMax), 0).rgb
+		* View.OneOverPreExposure * InvK;
+	const float3 Glare = bGlow ? GlowTexture.SampleLevel(LutSampler, UV, 0).rgb : 0;
+	// ER: x = S*HDR + GlareLuminance*GLARE, GLARE = 0.05*bloom + shafts + S*glow (bloom/shafts already exposed)
+	const float3 E = S * (HDR + Glare) + (bBloom ? BloomWeight * BloomTexture.SampleLevel(LutSampler, UV, 0).rgb : 0)
+		+ (bShafts ? ShaftTexture.SampleLevel(LutSampler, UV, 0).rgb : 0);
+	const float3 X = max(float3(dot(ColorMatrix0.xyz, E), dot(ColorMatrix1.xyz, E), dot(ColorMatrix2.xyz, E)), 0);
+	const float3 Z = pow(X, ReinhardContrast);
+	float3 T = Z / (1 + Z);
+	const float R = length((2 * UV - 1) * VignetteParam.xy);
+	const float Av = 1 - saturate(R * VignetteParam.z + VignetteParam.w);
+	T *= pow(Av * Av * (3 - 2 * Av), 4);
+	const float3 Enc = pow(saturate(T), 1.0 / 2.2);
+	return bApplyLut ? LutTexture.SampleLevel(LutSampler, Enc * (15.0 / 16.0) + 1.0 / 32.0, 0).rgb : Enc;
+}
+
+void TonemapPS(float4 SvPosition : SV_POSITION, out float4 OutColor : SV_Target0)
+{
+	const float2 UV = (SvPosition.xy - Input_ViewportMin) * Input_ViewportSizeInverse;
+	const float S = ExposureTexture.Load(int3(0, 0, 0)).r;	// (.g holds the adapted A history)
+	const float2 D = 2 * UV - 1;
+	float3 C;
+	C.r = ToneMapAt(UV + ChromaticRG.xy * D, S).r;
+	C.g = ToneMapAt(UV + ChromaticRG.zw * D, S).g;
+	C.b = ToneMapAt(UV + ChromaticB * D, S).b;
+	if (Veil.a > 0)
+	{
+		// thicker towards the edges, like flying into a cloud bank
+		const float Cover = saturate(Veil.a * (1.0 + 0.35 * dot(D, D)));
+		C = lerp(C, Veil.rgb, Cover);
+	}
+	OutColor = float4(pow(saturate(C), DisplayGamma), 1);
+	if (DebugView == 14)
+	{
+		const float3 G = S * GlowTexture.SampleLevel(LutSampler, UV, 0).rgb;
+		OutColor = float4(pow(saturate(G / (1 + G)), 1 / 2.2), 1);
+	}
+}

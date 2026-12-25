@@ -1,0 +1,18 @@
+{
+  "FileVersion": 3,
+  "Version": 1,
+  "VersionName": "0.2",
+  "FriendlyName": "ER Render",
+  "Description": "ERPipeline only for ArenaPreview material shader paths",
+  "Category": "Rendering",
+  "CreatedBy": "ART001 (Claude)",
+  "CanContainContent": false,
+  "Modules": [
+    {
+      "Name": "ERPipeline",
+      "Type": "Runtime",
+      "LoadingPhase": "PostConfigInit"
+    }
+  ],
+  "EnabledByDefault": true
+}

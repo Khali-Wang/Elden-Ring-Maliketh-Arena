@@ -1,0 +1,567 @@
+// ER volumetric fog as a per-pixel model (ART001 u2/fog/README.md): exact optical depth along VIEW DEPTH, frozen at 300 m,
+// N log-spaced segments with sun visibility from a static sun-aligned depth capture. SceneColor = SceneColor*T + K*L.
+#include "/Engine/Private/Common.ush"
+#include "/Engine/Private/DeferredShadingCommon.ush"
+
+float FogG;			// fixed density [1/m]
+float FogA;			// height distribution [1/m]
+float FogB;			// height density scale [1/m]
+float FogStart;		// start distance (view depth) [m]
+float FogFar;		// far depth [m]
+float FogEnd;		// EM-001: analytic height-fog tail end [m view depth] (GPARAM FogEndDepth); <= FogFar = no tail
+float3 FogAmb;
+float3 FogDir;
+float3 FogOpp;
+float3 FogSunDirGame;	// toward the sun, game axes
+float K;
+int NumSteps;
+int bShadow;
+int DebugView;		// 10 = in-scatter (K*L), 11 = transmittance
+int WaterStencil;	// EM-001: custom stencil of the distant sea; it writes custom depth (no scene depth), fog it at that depth (ER ocean4 writes depth)
+int GlowStencil;	// custom stencil of the Erdtree (glow source): ER draws it after the fog composite, so it is not fogged
+float4x4 TranslatedWorldToShadow;	// -> (u, v, depth cm along the capture axis)
+float ShadowBias;	// cm
+Texture2D ShadowDepth;
+SamplerState ShadowSampler;
+// WE-002: ambient gate start; injected overworld fog volumes (WA001/fogvol-inject/README.md): extra grey extinction lit by this fog
+float FogAmbStart;
+int NumInj;
+float4 InjData[8 * 14];	// LD-004: up to 8 injected volumes (m16 main-1: ER injects 7)
+float3 CamER;			// camera, ER world metres
+float TimeS;
+Texture3D NoiseTexture;	// 8^3 value noise (as ERFogVolume.usf)
+Texture2D EdgeTexture;
+Texture2D InjHM0;
+Texture2D InjHM1;
+Texture2D InjHM2;
+Texture2D InjHM3;
+Texture2D InjHM4;
+Texture2D InjHM5;
+Texture2D InjHM6;
+Texture2D InjHM7;
+SamplerState WrapLinear;
+SamplerState ClampLinear;
+
+float Fint(float x) { return x >= 0 ? 1 - exp(-x) : 2 * x + 1 - exp(x); }
+
+// EM-001 analytic tail, exact port of ER GXVolumetricFog_SceneComposite (ART001/u1/fog/disassembly, %50-%149): optical depth of
+// the height fog along the ray between view depth Far and zE = min(EndDepth, depth). m = camera-relative height per metre of view
+// depth, LenR = ray length per metre of view depth (both game metres). Heights at the two ends: h = m * z (g_HeightFactor.w ~ 0).
+float TailTau(float m, float LenR, float zE)
+{
+	const float h0 = m * FogFar, h1 = m * zE;
+	const float Seg = (zE - FogFar) * LenR;	// ER: (1 - Far / zE) * |viewPos(zE)|
+	if (abs(FogA * (h1 - h0)) < 1e-4)
+	{
+		const float F0 = h0 > 0 ? exp(-FogA * h0) : 2 - exp(FogA * h0);
+		return (FogB * F0 + FogG) * Seg;
+	}
+	const float Hx = max(h0, h1), Hn = min(h0, h1);
+	const float Pos = (exp(-FogA * max(Hx, 0)) - exp(-FogA * max(Hn, 0))) / FogA;	// above the camera: f = e^-a h
+	const float Neg = 2 * (min(Hx, 0) - min(Hn, 0)) - (exp(FogA * min(Hx, 0)) - exp(FogA * min(Hn, 0))) / FogA;	// below: f = 2 - e^a h
+	return abs(LenR / m) * FogB * (Neg - Pos) + Seg * FogG;	// ER: |len / dy| * b * int f dh + g * seg
+}
+
+float Tau(float z, float m)
+{
+	const float am = FogA * m;
+	const float hf = abs(am * z) < 1e-6 ? z * (1 - 0.5 * am * z) : Fint(am * z) / am;
+	return FogG * z + FogB * hf;
+}
+
+float InjHeight(int k, float2 uv)
+{
+	if (k == 0) return InjHM0.SampleLevel(ClampLinear, uv, 0).r;
+	if (k == 1) return InjHM1.SampleLevel(ClampLinear, uv, 0).r;
+	if (k == 2) return InjHM2.SampleLevel(ClampLinear, uv, 0).r;
+	if (k == 3) return InjHM3.SampleLevel(ClampLinear, uv, 0).r;
+	if (k == 4) return InjHM4.SampleLevel(ClampLinear, uv, 0).r;
+	if (k == 5) return InjHM5.SampleLevel(ClampLinear, uv, 0).r;
+	if (k == 6) return InjHM6.SampleLevel(ClampLinear, uv, 0).r;
+	return InjHM7.SampleLevel(ClampLinear, uv, 0).r;
+}
+
+// ER GXFogVolume_WriteInjectingDensity density of volume k at ER world point P (1/m), near fade at radial distance r
+float InjDensity(int k, float3 P, float r)
+{
+	const int b = k * 14;
+	const float4x4 InvWorld = float4x4(InjData[b + 0], InjData[b + 1], InjData[b + 2], InjData[b + 3]);
+	const float3 l = mul(float4(P, 1), InvWorld).xyz;
+	if (any(abs(l) > 1)) return 0;
+	const float3 Ctr = InjData[b + 4].xyz; const float Intensity = InjData[b + 4].w;
+	const float3 Ext = InjData[b + 5].xyz; const float NearMin = InjData[b + 5].w;
+	const float3 Scroll = InjData[b + 6].xyz; const float InvNear = InjData[b + 6].w;
+	const float EdgeDist = InjData[b + 7].w, EdgeExp = InjData[b + 8].w, HFall = InjData[b + 9].w, HBaseY = InjData[b + 10].w;
+	const float InvHRange = InjData[b + 11].x, Freq = InjData[b + 11].y, Lac = InjData[b + 11].z, Gain = InjData[b + 11].w;
+	const float Offset = InjData[b + 12].x, Threshold = InjData[b + 12].y, SS = InjData[b + 12].z, InvFadeHM = InjData[b + 13].w;
+	// ceiling height map (top view): fog only below h, linear fade over FadeDistanceForHeightMap
+	const float h = InjHeight(k, float2(0.5 * (l.x + 1), 0.5 * (1 - l.z)));
+	if (h < 0.5 * (l.y + 1)) return 0;
+	const float hmf = InvFadeHM != 0 ? saturate(Ext.y * (2 * h - 1 - l.y) * InvFadeHM) : 1;
+	const float near = saturate((r - NearMin) * InvNear);
+	if (near <= 0) return 0;
+	const float3 u = 0.5 * (P - Ctr) + 0.5;
+	const float3 s = TimeS * Scroll;
+	const float n1 = NoiseTexture.SampleLevel(WrapLinear, Freq * (u + s), 0).r;
+	const float3 d = Ext * (1 - abs(l));
+	const float md = min(d.x, min(d.y, d.z));
+	float e = 1;
+	if (md < EdgeDist)
+	{
+		const float3 sg = sign(l);
+		float2 nuv;
+		if (d.x == md) nuv = float2(l.y, l.z) * 0.5 * sg.x + 0.5;
+		else if (d.y == md) nuv = float2(l.z, l.x) * 0.5 * sg.y + 0.5;
+		else nuv = float2(l.x, l.y) * 0.5 * sg.z + 0.5;
+		const float e0 = saturate(d.x / EdgeDist) * saturate(d.y / EdgeDist) * saturate(d.z / EdgeDist) * (EdgeTexture.SampleLevel(WrapLinear, nuv, 0).r + 0.5);
+		e = exp2(log2(saturate(e0)) * EdgeExp);
+	}
+	const float n1e = n1 * e;
+	if (Threshold > n1e) return 0;
+	float val;
+	if (Gain != 0)
+	{
+		const float n2 = NoiseTexture.SampleLevel(WrapLinear, Lac * Freq * (u + SS * s), 0).r;
+		const float n3 = NoiseTexture.SampleLevel(WrapLinear, Lac * Lac * Freq * (u + SS * SS * s), 0).r;
+		val = max(0, ((Gain * n2 + n1e) * e + Gain * Gain * n3 + Offset) * e);
+	}
+	else
+	{
+		val = max(0, (n1e * e + Offset) * e);
+	}
+	float rho = val * hmf * Intensity * near;
+	if (InvHRange > 0) rho *= saturate(exp2(log2(InvHRange * abs(P.y - HBaseY)) * HFall));
+	return rho;
+}
+
+// injected extinction at view depth z (m) along the game-axis ray (per metre of view depth)
+float InjSigma(float3 RayG, float z)
+{
+	const float3 P = CamER + RayG * z;
+	const float r = length(RayG) * z;
+	float sigma = 0;
+	for (int k = 0; k < NumInj; ++k)
+	{
+		if (z <= InjData[k * 14 + 13].z) sigma += InjDensity(k, P, r);
+	}
+	return sigma;
+}
+
+float SunVisibility(float3 TW)
+{
+	const float3 S = mul(float4(TW, 1), TranslatedWorldToShadow).xyz;
+	if (any(S.xy < 0) || any(S.xy > 1))
+	{
+		return 1;
+	}
+	// 2x2 percentage-closer filter (bilinear weights) instead of one point test: no hard texel steps in the fog shadow
+	float2 Size;
+	ShadowDepth.GetDimensions(Size.x, Size.y);
+	const float2 P = S.xy * Size - 0.5;
+	const float2 F = frac(P);
+	const float2 B = (floor(P) + 0.5) / Size;
+	const float2 Px = float2(1 / Size.x, 0), Py = float2(0, 1 / Size.y);
+	const float v00 = S.z <= ShadowDepth.SampleLevel(ShadowSampler, B, 0).r + ShadowBias ? 1 : 0;
+	const float v10 = S.z <= ShadowDepth.SampleLevel(ShadowSampler, B + Px, 0).r + ShadowBias ? 1 : 0;
+	const float v01 = S.z <= ShadowDepth.SampleLevel(ShadowSampler, B + Py, 0).r + ShadowBias ? 1 : 0;
+	const float v11 = S.z <= ShadowDepth.SampleLevel(ShadowSampler, B + Px + Py, 0).r + ShadowBias ? 1 : 0;
+	return lerp(lerp(v00, v10, F.x), lerp(v01, v11, F.x), F.y);
+}
+
+// ER evaluates the fog light shadow with several samples per froxel (DirLightShadowSampleCount = 10 at Limgrave noon) plus
+// dither and blur; here: 4 jittered samples across the segment [za, zb] (view depth, m), per-pixel noise J in [0, 1)
+float SunVisibilitySeg(float3 CamTW, float3 RayTW, float za, float zb, float J)
+{
+	float V = 0;
+	UNROLL for (int s = 0; s < 4; ++s)
+	{
+		const float z = za + (zb - za) * ((s + J) / 4.0);
+		V += SunVisibility(CamTW + RayTW * (z * 100.0));
+	}
+	return V * 0.25;
+}
+
+// injected-volume fog along one ray up to view depth zc (m): ER froxel slices (0.1..2000 m view depth, 36 log slices), 2 density
+// samples each; ambient gated from FogAmbStart, sun term from FogStart (ER g_HeightFogParam.z / DirLightStartDist); T includes the
+// injected optical depth (grey, global fog light). Returns (L, T).
+float4 IntegrateInjected(float3 CamTW, float3 RayTW, float zc, float J)
+{
+	const float3 RayG = float3(RayTW.x, RayTW.z, -RayTW.y);
+	const float m = RayG.y;
+	const float c = dot(FogSunDirGame, normalize(RayG));
+	const float3 Ph = (FogDir * (0.5 + 0.5 * c) + FogOpp * (0.5 - 0.5 * c)) * 0.1591549;
+	const float Lx = log2(1.1), Lz = log2(2001.0 / 1.1);
+	float tauInj = 0, za = 0.1, Ta = exp(-Tau(za, m));
+	float3 L = 0;
+	for (int k = 1; k <= 36 && za < zc; ++k)
+	{
+		const float zb = min(exp2(Lx + k / 36.0 * Lz) - 1, zc);
+		const float dz = zb - za;
+		tauInj += 0.5 * (InjSigma(RayG, za + 0.25 * dz) + InjSigma(RayG, za + 0.75 * dz)) * dz;
+		const float Tb = exp(-Tau(zb, m) - tauInj);
+		const float V = bShadow ? SunVisibilitySeg(CamTW, RayTW, za, zb, J) : 1;
+		const float gA = saturate((zb - FogAmbStart) / max(dz, 1e-4)), gD = saturate((zb - FogStart) / max(dz, 1e-4));
+		L += (FogAmb * gA + Ph * V * gD) * (Ta - Tb);
+		Ta = Tb;
+		za = zb;
+	}
+	return float4(L, Ta);
+}
+
+// LD-004 froxel grid (ER g_InScatterTex 144 x 88, slices 0..36 = view depth 0.1..2000 m): the injected-volume fog is integrated per
+// froxel column and interpolated per pixel, like ER, so the 8^3 density noise stays as soft as ER's (per-pixel evaluation turned it
+// into grain). Atlas: x = column, y = slice * 88 + row.
+#define ER_FROXEL_W 144
+#define ER_FROXEL_H 88
+#define ER_FROXEL_SLICES 37
+Texture2D FroxelTexture;
+int bFroxel;
+
+float SliceDepth(float k) { return exp2(log2(1.1) + k / 36.0 * log2(2001.0 / 1.1)) - 1; }
+
+void FroxelPS(float4 SvPosition : SV_POSITION, out float4 OutColor : SV_Target0)
+{
+	const int2 P = int2(SvPosition.xy);
+	const int Slice = P.y / ER_FROXEL_H;
+	// ER dithers the density sample inside each froxel (4x4 dither texture) and accumulates it over frames, i.e. the noise is averaged
+	// over the froxel footprint: 2x2 sub-rays here, then FroxelBlurPS
+	const float zEnd = Slice == 0 ? 0.1 : SliceDepth(Slice);
+	float4 Acc = 0;
+	UNROLL for (int j = 0; j < 2; ++j)
+	{
+		UNROLL for (int i = 0; i < 2; ++i)
+		{
+			const float2 UV = (float2(P.x, P.y - Slice * ER_FROXEL_H) + float2(0.25 + 0.5 * i, 0.25 + 0.5 * j)) / float2(ER_FROXEL_W, ER_FROXEL_H);
+			const float2 ScreenPos = (UV * 2 - 1) * float2(1, -1);
+			const float3 RayTW = mul(float4(ScreenPos, 1, 1), View.ScreenToTranslatedWorld).xyz - View.TranslatedWorldCameraOrigin;
+			Acc += IntegrateInjected(View.TranslatedWorldCameraOrigin, RayTW, zEnd, 0.25 + 0.5 * ((i + j) & 1));
+		}
+	}
+	OutColor = Acc * 0.25;
+}
+
+// PF-002 (2026-10-15): the same froxel atlas in one march per column. FroxelPS integrates every froxel from the camera to its own
+// slice (36 * 37 / 2 = 666 steps per column and sub-ray); the per-slice result of IntegrateInjected is a prefix of the same march,
+// so one 36-step march per column and sub-ray writes all 37 slices with identical operations (bit-exact, ~1/18 of the work).
+#if COMPUTESHADER
+RWTexture2D<float4> FroxelOut;
+
+[numthreads(8, 8, 1)]
+void FroxelCS(uint3 DT : SV_DispatchThreadID)
+{
+	if (DT.x >= ER_FROXEL_W || DT.y >= ER_FROXEL_H)
+	{
+		return;
+	}
+	float4 Acc[ER_FROXEL_SLICES];
+	UNROLL for (int s = 0; s < ER_FROXEL_SLICES; ++s)
+	{
+		Acc[s] = 0;
+	}
+	const float3 CamTW = View.TranslatedWorldCameraOrigin;
+	const float Lx = log2(1.1), Lz = log2(2001.0 / 1.1);
+	UNROLL for (int j = 0; j < 2; ++j)
+	{
+		UNROLL for (int i = 0; i < 2; ++i)
+		{
+			const float2 UV = (float2(DT.x, DT.y) + float2(0.25 + 0.5 * i, 0.25 + 0.5 * j)) / float2(ER_FROXEL_W, ER_FROXEL_H);
+			const float2 ScreenPos = (UV * 2 - 1) * float2(1, -1);
+			const float3 RayTW = mul(float4(ScreenPos, 1, 1), View.ScreenToTranslatedWorld).xyz - View.TranslatedWorldCameraOrigin;
+			const float J = 0.25 + 0.5 * ((i + j) & 1);
+			// IntegrateInjected, kept step for step; slice k = state after step k (slice 0: no step, zEnd 0.1)
+			const float3 RayG = float3(RayTW.x, RayTW.z, -RayTW.y);
+			const float m = RayG.y;
+			const float c = dot(FogSunDirGame, normalize(RayG));
+			const float3 Ph = (FogDir * (0.5 + 0.5 * c) + FogOpp * (0.5 - 0.5 * c)) * 0.1591549;
+			float tauInj = 0, za = 0.1, Ta = exp(-Tau(za, m));
+			float3 L = 0;
+			Acc[0] += float4(L, Ta);
+			for (int k = 1; k <= 36; ++k)
+			{
+				const float zb = exp2(Lx + k / 36.0 * Lz) - 1;
+				const float dz = zb - za;
+				tauInj += 0.5 * (InjSigma(RayG, za + 0.25 * dz) + InjSigma(RayG, za + 0.75 * dz)) * dz;
+				const float Tb = exp(-Tau(zb, m) - tauInj);
+				const float V = bShadow ? SunVisibilitySeg(CamTW, RayTW, za, zb, J) : 1;
+				const float gA = saturate((zb - FogAmbStart) / max(dz, 1e-4)), gD = saturate((zb - FogStart) / max(dz, 1e-4));
+				L += (FogAmb * gA + Ph * V * gD) * (Ta - Tb);
+				Ta = Tb;
+				za = zb;
+				Acc[k] += float4(L, Ta);
+			}
+		}
+	}
+	UNROLL for (int s2 = 0; s2 < ER_FROXEL_SLICES; ++s2)
+	{
+		FroxelOut[int2(DT.x, s2 * ER_FROXEL_H + DT.y)] = Acc[s2] * 0.25;
+	}
+}
+#endif
+
+// 5x5 Gaussian (sigma 1.2 froxels) inside each slice band of the atlas (ER: dithered injection + temporal accumulation)
+void FroxelBlurPS(float4 SvPosition : SV_POSITION, out float4 OutColor : SV_Target0)
+{
+	const int2 P = int2(SvPosition.xy);
+	const int Base = (P.y / ER_FROXEL_H) * ER_FROXEL_H;
+	float4 Sum = 0;
+	float W = 0;
+	UNROLL for (int dy = -2; dy <= 2; ++dy)
+	{
+		UNROLL for (int dx = -2; dx <= 2; ++dx)
+		{
+			const int2 Q = int2(clamp(P.x + dx, 0, ER_FROXEL_W - 1), clamp(P.y + dy, Base, Base + ER_FROXEL_H - 1));
+			const float w = exp(-(dx * dx + dy * dy) / (2.0 * 1.44));
+			Sum += FroxelTexture.Load(int3(Q, 0)) * w;
+			W += w;
+		}
+	}
+	OutColor = Sum / W;
+}
+
+float4 SampleFroxel(float2 ScreenPos, float zc)
+{
+	const float2 UV = ScreenPos * float2(0.5, -0.5) + 0.5;
+	const float s = clamp((log2(zc + 1) - log2(1.1)) / log2(2001.0 / 1.1) * 36.0, 0.0, 36.0);
+	const float s0 = floor(s), s1 = min(s0 + 1, 36.0);
+	const float Ry = clamp(UV.y * ER_FROXEL_H, 0.5, ER_FROXEL_H - 0.5);
+	const float U = clamp(UV.x, 0.5 / ER_FROXEL_W, 1 - 0.5 / ER_FROXEL_W);
+	const float H = ER_FROXEL_H * ER_FROXEL_SLICES;
+	const float4 A = FroxelTexture.SampleLevel(ClampLinear, float2(U, (s0 * ER_FROXEL_H + Ry) / H), 0);
+	const float4 B = FroxelTexture.SampleLevel(ClampLinear, float2(U, (s1 * ER_FROXEL_H + Ry) / H), 0);
+	return lerp(A, B, s - s0);
+}
+
+// LD-004 ER local lights in the volumetric fog (GXVolumetricFog_WriteLocalLight{Point,Spot} + SolveVolumetricFog), bit-exact port
+// verified in LD004/fogcheck/locallights (README section 2). Two atlas passes in the froxel layout:
+//   FogLocalSourcePS     144 x (88*36): rgb = local in-scatter source of froxel slice k (ER units per metre), a = sigma_k (1/m)
+//   FogLocalIntegratePS  144 x (88*37): rgb = local in-scatter integrated from 0.1 m to SliceDepth(j), a = T
+#define ER_FOG_MAX_LOCAL 48
+int NumFogLights;
+float4 FogLightData[ER_FOG_MAX_LOCAL * 5];
+//  [0] xyz = position (translated world, cm)  w = 1/R^2 (1/m^2)
+//  [1] xyz = fog colour (ER units, x 1/S if compensated)  w = size (1/m)
+//  [2] xyz = spot axis  w = flags: 1 = exposure compensated, 2 = spot
+//  [3] xyz = spot right * scale_x
+//  [4] xyz = spot up * scale_y
+float FogLocalG;
+Texture2D ExposureTexture;
+int bHasExposure;
+float FallbackS;
+Texture2D FogLocalSource;
+Texture2D FogLocalTexture;
+int bFogLocal;
+
+// total extinction of froxel slice k (1/m of view depth), consistent with the T that MainPS uses
+float FroxelSigma(float3 RayTW, int x, int y, int k, float za, float zb)
+{
+	if (bFroxel)	// injected volumes: the froxel atlas holds T(SliceDepth(j))
+	{
+		const float Ta = k == 0 ? 1.0 : FroxelTexture.Load(int3(x, k * ER_FROXEL_H + y, 0)).a;
+		const float Tb = FroxelTexture.Load(int3(x, (k + 1) * ER_FROXEL_H + y, 0)).a;
+		return max(log(max(Ta, 1e-6) / max(Tb, 1e-6)), 0) / (zb - za);
+	}
+	return max(Tau(zb, RayTW.z) - Tau(za, RayTW.z), 0) / (zb - za);
+}
+
+// ER CS_WriteLocalLight for one froxel and all fog lights (ER: one dispatch per light over its froxel box; same sum)
+void FogLocalSourcePS(float4 SvPosition : SV_POSITION, out float4 OutColor : SV_Target0)
+{
+	const int2 P = int2(SvPosition.xy);
+	const int k = P.y / ER_FROXEL_H;
+	const int y = P.y - k * ER_FROXEL_H;
+	const float2 UV = (float2(P.x, y) + 0.5) / float2(ER_FROXEL_W, ER_FROXEL_H);
+	const float2 ScreenPos = (UV * 2 - 1) * float2(1, -1);
+	const float3 CamTW = View.TranslatedWorldCameraOrigin;
+	const float3 RayTW = mul(float4(ScreenPos, 1, 1), View.ScreenToTranslatedWorld).xyz - CamTW;	// per unit view depth
+	const float za = k == 0 ? 0.1 : SliceDepth(k);
+	const float zb = SliceDepth(k + 1);
+	const float Sigma = FroxelSigma(RayTW, P.x, y, k, za, zb);
+	const float3 Vd = normalize(RayTW);
+	const float S = bHasExposure ? max(ExposureTexture.Load(int3(0, 0, 0)).r, 1e-3) : FallbackS;
+	const float G = FogLocalG;
+	const float G2 = G * G;
+	const float3 Pa = CamTW + RayTW * (za * 100.0);
+	const float3 Ab = RayTW * ((zb - za) * 100.0);
+	float3 Acc = 0;
+	for (int i = 0; i < NumFogLights; ++i)
+	{
+		const float4 A = FogLightData[i * 5 + 0];
+		const float4 B = FogLightData[i * 5 + 1];
+		const float4 C = FogLightData[i * 5 + 2];
+		const float t = saturate(dot(A.xyz - Pa, Ab) / max(dot(Ab, Ab), 1e-6));
+		const float3 Q = (Pa + Ab * t - A.xyz) * 0.01;
+		if (dot(Q, Q) * A.w >= 1)
+		{
+			continue;	// froxel centre segment outside the light sphere
+		}
+		const int Flags = (int)(C.w + 0.5);
+		const float3 Rs = FogLightData[i * 5 + 3].xyz;
+		const float3 Us = FogLightData[i * 5 + 4].xyz;
+		float Sum = 0;
+		UNROLL for (int s = 0; s < 8; ++s)	// ER SampleCount 8, no dither: (s + 0.5) / 8 of the slice in log depth
+		{
+			const float z = SliceDepth(k + (s + 0.5) / 8.0);
+			const float3 Dl = (CamTW + RayTW * (z * 100.0) - A.xyz) * 0.01;	// light -> sample (m)
+			const float d2 = dot(Dl, Dl);
+			const float d = sqrt(d2);
+			const float X = d * B.w;
+			const float Fall = saturate(1 - d2 * A.w) / (1 + 0.7 * X * X);
+			const float Kk = 1.4 / (X + 1.4);
+			const float K2 = Kk * Kk;
+			const float Mu = (1 - K2) * dot(-Dl / max(d, 1e-6), Vd) + K2;
+			const float Ph = 0.25 * (1 - G2) / pow(max(1 + G2 - 2 * G * Mu, 1e-6), 1.5);
+			float Cone = 1;
+			if (Flags >= 2)
+			{
+				const float W = dot(Dl, C.xyz);
+				const float2 Suv = float2(dot(Dl, Rs), dot(Dl, Us)) / max(abs(W), 1e-6);
+				const float Cs = saturate(1 - dot(Suv, Suv));
+				Cone = W > 0 ? Cs * Cs : 0;	// fog cone is squared (the surface cone is not)
+			}
+			Sum += exp(-Sigma * d) * Sigma * Fall * Ph * Cone;
+		}
+		Acc += B.rgb * (Sum / 8.0) * (((Flags & 1) != 0) ? 1.0 / S : 1.0);
+	}
+	OutColor = float4(Acc, Sigma);
+}
+
+// ER CS_SolveVolumetricFog on the local source (same sigma, so the same T as the global term)
+void FogLocalIntegratePS(float4 SvPosition : SV_POSITION, out float4 OutColor : SV_Target0)
+{
+	const int2 P = int2(SvPosition.xy);
+	const int j = P.y / ER_FROXEL_H;
+	const int y = P.y - j * ER_FROXEL_H;
+	float3 L = 0;
+	float Tl = 0;
+	for (int k = 0; k < j; ++k)
+	{
+		const float4 Sk = FogLocalSource.Load(int3(P.x, k * ER_FROXEL_H + y, 0));
+		const float dz = SliceDepth(k + 1) - (k == 0 ? 0.1 : SliceDepth(k));
+		const float f = Sk.a > 1e-9 ? (1 - exp(-Sk.a * dz)) / Sk.a : dz;
+		L += Sk.rgb * exp(-Tl) * f;
+		Tl += Sk.a * dz;
+	}
+	OutColor = float4(L, exp(-Tl));
+}
+
+float4 SampleAtlas(Texture2D Tex, float2 ScreenPos, float zc)
+{
+	const float2 UV = ScreenPos * float2(0.5, -0.5) + 0.5;
+	const float s = clamp((log2(zc + 1) - log2(1.1)) / log2(2001.0 / 1.1) * 36.0, 0.0, 36.0);
+	const float s0 = floor(s);
+	const float s1 = min(s0 + 1, 36.0);
+	const float Ry = clamp(UV.y * ER_FROXEL_H, 0.5, ER_FROXEL_H - 0.5);
+	const float U = clamp(UV.x, 0.5 / ER_FROXEL_W, 1 - 0.5 / ER_FROXEL_W);
+	const float H = ER_FROXEL_H * ER_FROXEL_SLICES;
+	const float4 A = Tex.SampleLevel(ClampLinear, float2(U, (s0 * ER_FROXEL_H + Ry) / H), 0);
+	const float4 B = Tex.SampleLevel(ClampLinear, float2(U, (s1 * ER_FROXEL_H + Ry) / H), 0);
+	return lerp(A, B, s - s0);
+}
+
+#ifndef ER_FOG_WRITE_T
+#define ER_FOG_WRITE_T 0
+#endif
+void MainPS(float4 SvPosition : SV_POSITION, out float4 OutColor : SV_Target0
+#if ER_FOG_WRITE_T
+	, out float4 OutT : SV_Target1	// LD-004 bGlowStencilFog: fog transmittance for the GLOW source (ER emissive RT x T)
+#endif
+	)
+{
+#if ER_FOG_WRITE_T
+	OutT = float4(1, 0, 0, 0);
+#endif
+	const float2 BufferUV = SvPositionToBufferUV(SvPosition);
+	float SceneDepth = CalcSceneDepth(BufferUV);	// view z, cm
+	if (WaterStencil > 0)
+	{
+		const int2 Px = int2(SvPosition.xy);
+		const uint Stencil = SceneTexturesStruct.CustomStencilTexture.Load(int3(Px, 0)) STENCIL_COMPONENT_SWIZZLE;
+		const float CustomZ = SceneTexturesStruct.CustomDepthTexture.Load(int3(Px, 0)).r;	// device Z, reversed
+		if (Stencil == (uint)WaterStencil && CustomZ > SceneTexturesStruct.SceneDepthTexture.Load(int3(Px, 0)).r)
+		{
+			SceneDepth = ConvertFromDeviceZ(CustomZ);
+		}
+	}
+	if (GlowStencil > 0 && DebugView == 0)
+	{
+		const int2 Px = int2(SvPosition.xy);
+		const uint Stencil = SceneTexturesStruct.CustomStencilTexture.Load(int3(Px, 0)) STENCIL_COMPONENT_SWIZZLE;
+		const float CustomZ = SceneTexturesStruct.CustomDepthTexture.Load(int3(Px, 0)).r;	// device Z, reversed
+		const float SceneZ = SceneTexturesStruct.SceneDepthTexture.Load(int3(Px, 0)).r;
+		if (Stencil == (uint)GlowStencil && CustomZ >= SceneZ * 0.999)
+		{
+			OutColor = float4(0, 0, 0, 1);	// in front of the scene: no in-scatter, full transmittance
+			return;
+		}
+	}
+	const float2 ScreenPos = SvPositionToScreenPosition(SvPosition).xy;
+	// view-space ray per unit view depth (translated world, cm per cm)
+	const float3 RayTW = mul(float4(ScreenPos, 1, 1), View.ScreenToTranslatedWorld).xyz - View.TranslatedWorldCameraOrigin;
+	const float3 CamTW = View.TranslatedWorldCameraOrigin;
+	const float3 RayG = float3(RayTW.x, RayTW.z, -RayTW.y);		// game axes, metres per metre of view depth
+	const float m = RayG.y;
+	const float c = dot(FogSunDirGame, normalize(RayG));
+	const float J = frac(52.9829189 * frac(dot(SvPosition.xy, float2(0.06711056, 0.00583715))));	// interleaved gradient noise
+	const float3 Ph = (FogDir * (0.5 + 0.5 * c) + FogOpp * (0.5 - 0.5 * c)) * 0.1591549;
+	const float zc = min(SceneDepth / 100.0, FogFar);
+
+	float3 L;
+	float T = exp(-Tau(zc, m));
+	if (NumInj > 0)
+	{
+		const float4 R = bFroxel ? SampleFroxel(ScreenPos, zc) : IntegrateInjected(CamTW, RayTW, zc, J);
+		L = R.rgb;
+		T = R.a;
+	}
+	else if (bShadow)
+	{
+		const float zs = min(FogStart, zc);
+		float Tprev = exp(-Tau(zs, m));
+		float za = zs;
+		L = 0;
+		if (FogAmbStart < FogStart)	// ambient from FogAmbStart (sun term still from FogStart)
+		{
+			const float z0 = min(FogAmbStart, zs);
+			L += FogAmb * (exp(-Tau(z0, m)) - Tprev);
+		}
+		for (int i = 0; i < NumSteps; ++i)
+		{
+			const float zb = (zs + 1) * pow((zc + 1) / (zs + 1), (i + 1.0) / NumSteps) - 1;
+			const float Tb = exp(-Tau(zb, m));
+			const float V = SunVisibilitySeg(CamTW, RayTW, za, zb, J);
+			L += (FogAmb + Ph * V) * (Tprev - Tb);
+			Tprev = Tb;
+			za = zb;
+		}
+	}
+	else
+	{
+		// closed form with ER's start-slice gate (slice [2.8281, 3.4739] m, weight 0.733854)
+		const float z0 = min(2.828132, zc), z1 = min(3.473899, zc);
+		const float T0 = exp(-Tau(z0, m)), T1 = exp(-Tau(z1, m));
+		L = (FogAmb + Ph) * (0.733854 * (T0 - T1) + (T1 - T));
+	}
+
+	// EM-001: beyond FogFar ER adds the analytic tail (EnableAnalyticalFog, on in every overworld frame captured: Limgrave 4000 m,
+	// Altus 2200 m, Caelid 2000 m): L += T * (1 - Tt) * S(Far), T *= Tt. ExtinctionScale is 1 in all captures (grey).
+	// S(Far) = the in-scatter source at the far slice (ER froxel slice N+1): ambient + sun phase, unshadowed at >= 2 km.
+	const float zPix = SceneDepth / 100.0;
+	if (FogEnd > FogFar && zPix > FogFar)
+	{
+		const float Tt = exp(-TailTau(m, length(RayG), min(FogEnd, zPix)));
+		L += (FogAmb + Ph) * (T * (1 - Tt));
+		T *= Tt;
+	}
+	// LD-004 ER local lights in the fog: not gated by FogStart / FogAmbStart (from 0.1 m), same T as the global term
+	const float3 Lloc = bFogLocal ? SampleAtlas(FogLocalTexture, ScreenPos, zc).rgb : float3(0, 0, 0);
+	L += Lloc;
+	const float3 Lue = L * K * View.PreExposure;
+	if (DebugView == 15) { OutColor = float4(Lloc * K * View.PreExposure, 0); return; }	// FogLocalLights
+	if (DebugView == 10) { OutColor = float4(Lue, 0); return; }
+	if (DebugView == 11) { OutColor = float4(T, T, T, 0); return; }
+	if (DebugView == 12) { OutColor = float4(SunVisibility(CamTW + RayTW * min(SceneDepth, 1e6)).xxx, 0); return; }
+	OutColor = float4(Lue, T);
+#if ER_FOG_WRITE_T
+	OutT = float4(T, 0, 0, 0);
+#endif
+}

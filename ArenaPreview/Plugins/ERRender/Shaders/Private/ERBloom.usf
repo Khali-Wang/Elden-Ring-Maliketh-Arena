@@ -1,0 +1,65 @@
+// ER bloom (ToneMap_BrightPassTemporal -> BloomGaussBlur x5 levels -> BloomCompositeUpScale), LD-004 bloom/README.md.
+// Exposed units (x S) throughout, as ER; the tone mapper adds BloomWeight (0.05) x level 0. v1: no temporal history.
+#include "/Engine/Private/Common.ush"
+#include "/Engine/Private/ScreenPass.ush"
+
+Texture2D SceneColorTexture;
+SamplerState LinearSampler;
+SCREEN_PASS_TEXTURE_VIEWPORT(Input)
+float InvK;
+Texture2D ExposureTexture;
+float BrightThreshold;
+Texture2D SourceTexture;
+float2 SourceInvSize;
+float2 TargetInvSize;
+float2 BlurDir;
+Texture2D CoarseTexture;
+
+static const float3 ERLuma = float3(0.29891, 0.58661, 0.11448);
+static const float BloomW[7] = { 0.0366328, 0.111281, 0.216745, 0.270682, 0.216745, 0.111281, 0.0366328 };
+
+float3 SceneER(float2 UV)	// UV over the input viewport -> ER radiance
+{
+	const float2 P = Input_UVViewportMin + UV * Input_UVViewportSize;
+	return SceneColorTexture.SampleLevel(LinearSampler, clamp(P, Input_UVViewportBilinearMin, Input_UVViewportBilinearMax), 0).rgb * View.OneOverPreExposure * InvK;
+}
+
+// ER downsample (2x2 box at 1/2) + BrightPassTemporal without history: x S, soft threshold max(0, L - T) / L
+void BrightPS(float4 SvPosition : SV_POSITION, out float4 OutColor : SV_Target0)
+{
+	const float2 UV = SvPosition.xy * TargetInvSize;
+	const float2 Q = 0.25 * TargetInvSize;
+	float3 C = 0.25 * (SceneER(UV + float2(-Q.x, -Q.y)) + SceneER(UV + float2(Q.x, -Q.y)) + SceneER(UV + float2(-Q.x, Q.y)) + SceneER(UV + float2(Q.x, Q.y)));
+	const float S = ExposureTexture.Load(int3(0, 0, 0)).r;
+	float3 B = C * S;
+	const float L = dot(B, ERLuma);
+	B *= max(0, L - BrightThreshold) / (L + 1e-4);
+	OutColor = float4(any(isnan(B)) ? 0 : B, 1);
+}
+
+// 7-tap Gaussian, sigma 1.5 texels of this level (ER cbToneMapSampleOffset)
+void GaussPS(float4 SvPosition : SV_POSITION, out float4 OutColor : SV_Target0)
+{
+	const float2 UV = SvPosition.xy * SourceInvSize;
+	const float2 Lo = 0.5 * SourceInvSize, Hi = 1 - 0.5 * SourceInvSize;
+	float3 Sum = 0;
+	UNROLL for (int i = 0; i < 7; ++i)
+	{
+		Sum += BloomW[i] * SourceTexture.SampleLevel(LinearSampler, clamp(UV + (i - 3) * BlurDir * SourceInvSize, Lo, Hi), 0).rgb;
+	}
+	OutColor = float4(Sum, 1);
+}
+
+// next level: one bilinear tap at the target pixel centre (ER DownSample2x2)
+void DownPS(float4 SvPosition : SV_POSITION, out float4 OutColor : SV_Target0)
+{
+	const float2 UV = SvPosition.xy * TargetInvSize;
+	OutColor = float4(SourceTexture.SampleLevel(LinearSampler, UV, 0).rgb, 1);
+}
+
+// ER BloomCompositeUpScale (One/One): this level + bilinear up of the coarser accumulated level
+void UpPS(float4 SvPosition : SV_POSITION, out float4 OutColor : SV_Target0)
+{
+	const float2 UV = SvPosition.xy * TargetInvSize;
+	OutColor = float4(SourceTexture.SampleLevel(LinearSampler, UV, 0).rgb + CoarseTexture.SampleLevel(LinearSampler, UV, 0).rgb, 1);
+}

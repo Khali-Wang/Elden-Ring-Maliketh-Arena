@@ -1,0 +1,23 @@
+// Imported local X is wearer-left, local Y is forward. Both masks vanish exactly at attachments.
+float z=Rest.z;
+float x=Rest.x, y=Rest.y;
+float az=atan2(-x,y+.001);
+float3 across=float3(-.305695,.952129,0.);
+float3 ahead=float3(.952129,.305695,0.);
+float3 up=float3(0.,0.,1.);
+float3 normal=cos(az)*ahead+sin(az)*across;
+float sec=Shot/24.;
+float trailing=1.-smoothstep(16.,96.,z);
+float pulse=sin(az*5.+.071*z-5.8*sec+.61*sin(az*3.-.091*z+2.8*sec));
+float detail=sin(az*9.-z*.11+8.9*sec+.58*sin(.183*z-3.*sec));
+float flicker=sin(az*3.+.152*z+6.1*sec);
+float3 full=(normal*(1.16*pulse+.35*detail)+up*(.74*flicker+.47*pulse)+across*.84*sin(.136*z+sec*6.))*trailing;
+float edge=smoothstep(750.,785.,Shot)*(1.-smoothstep(5.,31.,z));
+full+=up*edge*(1.08+1.14*pulse)+normal*1.9*edge;
+float ribbon=1.-smoothstep(46.,134.,z);
+float halfCape=(1.-smoothstep(113.,138.,z))*smoothstep(10.,16.,x);
+float loose=smoothstep(8.,16.,-y);
+float amp=lerp(halfCape*.52,ribbon,loose);
+float wave=.146*z+6.42*sec+x*.052+.31*sin(4.11*sec);
+float3 train=amp*(across*(sin(wave)*0.79+cos(.43*wave)*.34)-ahead*(.71+.50*cos(wave*.73+.16*x)) + up*(.35*sin(1.27*wave)+.23*cos(.91*x+wave)));
+return WindScale*(IsHem>.5 ? full : train);

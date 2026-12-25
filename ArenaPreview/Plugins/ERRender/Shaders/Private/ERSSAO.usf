@@ -1,0 +1,218 @@
+// ER SSAO (gxposteffect ScreenSpaceAO2_*), port of u2/ssao/source/ERSSAO_spec.hlsl (verified 99.9 % within 1/255 on 4 captures).
+// v1: P0 half depth, P1 AO (half), P3 bilateral upsample (full). Temporal accumulation (P2) not ported yet (~3-7/255 effect).
+// Units: UE cm (the spec's [m->cm] constants). Reversed-Z device depth in both engines.
+#include "/Engine/Private/Common.ush"
+#include "/Engine/Private/DeferredShadingCommon.ush"
+#include "/Engine/Private/BRDF.ush"
+#include "ERFoliage.ush"
+
+float2 HalfSize;
+float2 FullSize;
+int2 ViewMin;
+float ResolutionScale;	// HalfHeight/450 (ER captured at 900p; pixel-unit radius)
+uint FrameIndex;
+Texture2D HalfDepthTexture;
+Texture2D AOTexture;		// P1 output: R = AO, G = view z (cm)
+
+static const float2 kOffsets[8] = {
+	float2(0.0, -1.25), float2(-1.7677667, 1.7677667), float2(-3.75, 0.0), float2(-3.5355334, -3.5355334),
+	float2(0.0, -6.25), float2(5.303301, -5.303301), float2(8.75, 0.0), float2(7.071067, 7.071067) };
+static const float kRadiusNum = 8333.333;	// cm
+static const float kRadiusMin = 2.0;
+static const float kRadiusMax = 5.0;
+static const float kSkyViewZ = 390000.0;	// cm
+static const float kUpEps = 0.01;
+
+// ER has a finite far plane (10 km) where device Z 0 (border/sky) is a real distance; UE's projection is infinite,
+// so clamp to the device Z of 10 km to keep view positions finite.
+float LoadHalfDeviceZ(float2 UV)
+{
+	const float FarZ = ConvertToDeviceZ(1.0e6);
+	if (any(UV < 0) || any(UV >= 1)) { return FarZ; }
+	return max(HalfDepthTexture.Load(int3(int2(UV * HalfSize), 0)).r, FarZ);
+}
+
+float3 ViewPosFromUV(float2 UV, float DeviceZ)
+{
+	const float4 P = mul(float4(UV.x * 2 - 1, 1 - UV.y * 2, DeviceZ, 1), View.ClipToView);
+	return P.xyz / P.w;
+}
+
+float Hash(uint2 P, uint F)
+{
+	uint H = P.x * 73856093u ^ P.y * 19349663u ^ F * 83492791u;
+	H ^= H >> 13; H *= 0x5bd1e995u; H ^= H >> 15;
+	return (H & 0xFFFFFFu) / 16777216.0;
+}
+
+void HalfDepthPS(float4 SvPosition : SV_POSITION, out float4 OutColor : SV_Target0)
+{
+	const int2 F = ViewMin + int2(SvPosition.xy) * 2;
+	const float D0 = SceneTexturesStruct.SceneDepthTexture.Load(int3(F, 0)).r;
+	const float D1 = SceneTexturesStruct.SceneDepthTexture.Load(int3(F + int2(1, 0), 0)).r;
+	const float D2 = SceneTexturesStruct.SceneDepthTexture.Load(int3(F + int2(0, 1), 0)).r;
+	const float D3 = SceneTexturesStruct.SceneDepthTexture.Load(int3(F + int2(1, 1), 0)).r;
+	OutColor = max(max(D0, D1), max(D2, D3));
+}
+
+void AOPS(float4 SvPosition : SV_POSITION, out float4 OutColor : SV_Target0)
+{
+	const uint2 HP = uint2(SvPosition.xy);
+	const float2 UV = (HP + 0.5) / HalfSize;
+	const float3 P = ViewPosFromUV(UV, LoadHalfDeviceZ(UV));
+	const float Z = P.z;
+	if (!(Z < kSkyViewZ)) { OutColor = float4(1, Z, 0, 0); return; }
+
+	const float2 BufferUV = (ViewMin + HP * 2 + 0.5) * View.BufferSizeAndInvSize.zw;
+	const float3 Nw = normalize(GetGBufferData(BufferUV, false).WorldNormal);
+	const float3 N = mul(Nw, (float3x3)View.TranslatedWorldToView);
+
+	const float Ang = 6.2831853 * Hash(HP & 63, FrameIndex);
+	const float2 R = float2(cos(Ang), sin(Ang));
+	const float S = clamp(kRadiusNum * ResolutionScale / Z, kRadiusMin * ResolutionScale, kRadiusMax * ResolutionScale);
+	const float2 Texel = 1.0 / HalfSize;
+
+	float Acc = 0;
+	UNROLL for (int i = 0; i < 8; ++i)
+	{
+		const float2 O = kOffsets[i];
+		const float2 D = float2(S * Texel.x * (O.y * R.x + O.x * R.y), S * Texel.y * (O.y * R.y - O.x * R.x));
+		const float3 P1 = ViewPosFromUV(UV + D, LoadHalfDeviceZ(UV + D));
+		const float3 P2 = ViewPosFromUV(UV - D, LoadHalfDeviceZ(UV - D));
+		const float3 V1 = normalize(P1 - P), V2 = normalize(P2 - P);
+		const float F1 = saturate((0.9 * Z - P1.z) * (10.0 / Z));
+		const float F2 = saturate((0.9 * Z - P2.z) * (10.0 / Z));
+		const float C1 = saturate(1.0 - dot(V1, N));
+		const float C2 = saturate(1.0 - dot(V2, N));
+		const float A = (lerp(C1, 1.0, F1) + lerp(C2, 1.0, F2)) * 0.5;
+		Acc += A * A * 0.125;
+	}
+	OutColor = float4(saturate(Acc * 1.5 - 0.25), Z, 0, 0);
+}
+
+// P2 temporal (ScreenSpaceAO2_SeparatedReProj): history = last frame's P2 output (R = AO, G = view z cm).
+Texture2D HistoryTexture;
+SamplerState HistorySampler;
+int bHistoryValid;
+
+void TemporalPS(float4 SvPosition : SV_POSITION, out float4 OutColor : SV_Target0)
+{
+	const int2 HP = int2(SvPosition.xy);
+	const float2 UV = (HP + 0.5) / HalfSize;
+	const float DZ = LoadHalfDeviceZ(UV);
+	const float2 Cur = AOTexture.Load(int3(HP, 0)).rg;
+	OutColor = float4(Cur, 0, 0);
+	if (!(Cur.g < kSkyViewZ) || !bHistoryValid) { return; }
+	const float4 Q = mul(float4(UV.x * 2 - 1, 1 - UV.y * 2, DZ, 1), View.ClipToPrevClipWithAA);
+	if (Q.w <= 0) { return; }
+	float2 PUV = float2(Q.x / Q.w * 0.5 + 0.5, 0.5 - Q.y / Q.w * 0.5);
+	if (any(PUV < 0) || any(PUV > 1)) { return; }
+	PUV = min(PUV, 1.0 - 0.5 / HalfSize);
+	const float PZ = ConvertFromDeviceZ(Q.z / Q.w);
+	const float Hist = HistoryTexture.SampleLevel(HistorySampler, PUV, 0).r;
+	const float HistZ = HistoryTexture.Load(int3(int2(PUV * HalfSize), 0)).g;
+	const float Reject = saturate(abs(PZ - HistZ) / (0.02 * PZ));
+	const float W = 0.65 * (1 - Reject);
+	float Mn = Cur.r, Mx = Cur.r;
+	const int Nb[3] = { -2, 0, 1 };
+	UNROLL for (int j = 0; j < 3; ++j)
+	{
+		UNROLL for (int i = 0; i < 3; ++i)
+		{
+			if (i == 1 && j == 1) { continue; }
+			const int2 C = clamp(HP + int2(Nb[i], Nb[j]), 0, int2(HalfSize) - 1);
+			const float T = AOTexture.Load(int3(C, 0)).r;
+			Mn = min(Mn, T); Mx = max(Mx, T);
+		}
+	}
+	OutColor.r = lerp(Cur.r, clamp(Hist, Mn, Mx), W);
+}
+
+void UpsamplePS(float4 SvPosition : SV_POSITION, out float4 OutColor : SV_Target0)
+{
+	const int2 PixelPos = int2(SvPosition.xy);			// absolute buffer pixel (viewport offset included)
+	const int2 FP = PixelPos - ViewMin;
+	const float2 UV = (FP + 0.5) / FullSize;
+	const float Z = ConvertFromDeviceZ(SceneTexturesStruct.SceneDepthTexture.Load(int3(PixelPos, 0)).r);
+	const float2 HT = 0.5 / HalfSize;
+	const int2 MaxT = int2(HalfSize) - 1;
+	const float2 U0 = UV - HT, U1 = UV + HT;
+	const float2 T00 = AOTexture.Load(int3(clamp(int2(float2(U0.x, U0.y) * HalfSize), 0, MaxT), 0)).rg;
+	const float2 T10 = AOTexture.Load(int3(clamp(int2(float2(U1.x, U0.y) * HalfSize), 0, MaxT), 0)).rg;
+	const float2 T01 = AOTexture.Load(int3(clamp(int2(float2(U0.x, U1.y) * HalfSize), 0, MaxT), 0)).rg;
+	const float2 T11 = AOTexture.Load(int3(clamp(int2(float2(U1.x, U1.y) * HalfSize), 0, MaxT), 0)).rg;
+	const float2 F = frac(UV * HalfSize), G = 1 - F;
+	const float W00 = rcp(abs(T00.g / Z - 1) + kUpEps) * rsqrt(G.x * G.x + G.y * G.y);
+	const float W10 = rcp(abs(T10.g / Z - 1) + kUpEps) * rsqrt(F.x * F.x + G.y * G.y);
+	const float W01 = rcp(abs(T01.g / Z - 1) + kUpEps) * rsqrt(G.x * G.x + F.y * F.y);
+	const float W11 = rcp(abs(T11.g / Z - 1) + kUpEps) * rsqrt(F.x * F.x + F.y * F.y);
+	OutColor = (W00 * T00.r + W10 * T10.r + W01 * T01.r + W11 * T11.r) / (W00 + W10 + W01 + W11);
+}
+
+// Grass sun (EM-001, 2026-11-21; used by GrassSunPS below). ER's sun (GXLightAcc_DDirLightShadowed1, DXIL %102 = RT1.z * 10) lights
+// wrap materials with Cd/pi * [max(N.L + W, 0) / (1 + 2W) + W/(W+1) * ((N.V + 1)/2)^2 * saturate(L.-V)^32], W = 10 * RT1.z = 4 for
+// Grass2 (RT1.z = 0.4), so every blade gets 35-60 % of the ground's sun whatever its facing (measured on the ER meadow frame).
+// UE lights them with its SubsurfaceBxDF (Lambert N.L clamped + weak transmission): back-lit blades and the low tufts got ~12 %
+// and read as black stripes / bare soil (Work/World/Grass/dense5/README.md). UE's sun on these pixels is E*Sh*(Diffuse + Specular +
+// Transmission), so the factor (ER diffuse + UE specular) / (UE total) turns it into ER's lobe
+// with UE's own shadowing kept. UE terms follow ShadingModels.ush SubsurfaceBxDF (UE 5.8), transmittance taken as 1 (lit side).
+float3 ERGrassSunFactor(FGBufferData GB, float4 SvPosition)
+{
+	const float3 L = normalize(View.DirectionalLightDirection);
+	const float3 TW = mul(float4(SvPositionToScreenPosition(SvPosition).xy * GB.Depth, GB.Depth, 1), View.ScreenToTranslatedWorld).xyz;
+	const float3 V = normalize(View.TranslatedWorldCameraOrigin - TW);
+	const float3 N = normalize(GB.WorldNormal);
+	const float NoL = dot(N, L);
+	const float NoLc = saturate(NoL);
+	const float Wue = saturate(GB.CustomData.a);	// UE Opacity = ER RT1.z
+	const float W = 10 * Wue;
+	const float3 H = normalize(V + L);
+	const float NoH = saturate(dot(N, H));
+	const float VoH = saturate(dot(V, H));
+	const float NoV = saturate(abs(dot(N, V)) + 1e-5);
+	const float A2 = Pow4(max(GB.Roughness, 0.02));
+	const float3 Spec = NoLc > 0 ? NoLc * D_GGX(A2, NoH) * Vis_SmithJointApprox(A2, NoV, NoLc) * F_Schlick(GB.SpecularColor, VoH) : 0;
+	const float3 Diff = GB.DiffuseColor * (NoLc / PI);
+	const float InScatter = pow(saturate(dot(L, -V)), 12) * lerp(3, 0.1, Wue);
+	const float Wrapped = pow(saturate(NoL * (1.0 / 1.5) + (0.5 / 1.5)), 1.5) * (2.5 / 1.5);
+	const float BackScatter = GB.GBufferAO * lerp(1.0, Wrapped, Wue) / (PI * 2);
+	const float3 Trans = lerp(BackScatter, 1, InScatter) * ExtractSubsurfaceColor(GB);
+	const float Tr = W / (W + 1) * Square((dot(N, V) + 1) * 0.5) * pow(saturate(dot(L, -V)), 32);
+	const float3 Target = GB.DiffuseColor * ((max(NoL + W, 0) / (1 + 2 * W) + Tr) / PI) + Spec;
+	return clamp(Target / max(Diff + Spec + Trans, 1e-4), 0, 16);
+}
+
+// ER applies AO = min(SSAO, matAO) to the sun too (FC_SsaoWeight = 1): multiply UE's lit scene colour (direct sun) on geometry.
+Texture2D ERSSAOTexture;
+void AODirectPS(float4 SvPosition : SV_POSITION, out float4 OutColor : SV_Target0)
+{
+	const float2 BufferUV = SvPositionToBufferUV(SvPosition);
+	FGBufferData GB = GetGBufferData(BufferUV, false);
+	if (GB.ShadingModelID == SHADINGMODELID_UNLIT || GB.Depth > 1e8) { OutColor = 1; return; }
+	const float AO = ERIsFoliage(GB) ? GB.GBufferAO : min(ERSSAOTexture.Load(int3(SvPosition.xy, 0)).r, GB.GBufferAO);
+	OutColor = float4(AO, AO, AO, 1);
+}
+
+// Grass sun correction (PrePostProcess, after UE's lights, before ER fog): UE's sun = scene colour - SunBase (scene colour before
+// UE's lights = ER ambient + local lights); grass pixels get SunBase + sun * ERGrassSunFactor, every other pixel is left alone.
+Texture2D SunBaseTexture;
+Texture2D SceneColorCopyTexture;
+int bUseSSAO;
+int bSunAOAll;
+int bGrassSun;
+void GrassSunPS(float4 SvPosition : SV_POSITION, out float4 OutColor : SV_Target0)
+{
+	const float2 BufferUV = SvPositionToBufferUV(SvPosition);
+	FGBufferData GB = GetGBufferData(BufferUV, false);
+	const bool bGrass = bGrassSun && ERIsGrass(GB) && GB.ShadingModelID == SHADINGMODELID_SUBSURFACE;
+	if (GB.ShadingModelID == SHADINGMODELID_UNLIT || GB.Depth > 1e8 || (!bGrass && !bSunAOAll)) { discard; }
+	const int3 P = int3(SvPosition.xy, 0);
+	const float4 C = SceneColorCopyTexture.Load(P);
+	const float3 Base = SunBaseTexture.Load(P).rgb;
+	const float3 Sun = max(C.rgb - Base, 0);
+	// ER: the sun is weighted by ao = min(SSAO, matAO) as well (DDirLightShadowed1 lerp(1, ao, FC_SsaoWeight), weight 1)
+	// foliage (SpeedTree marker) keeps only the material AO, like ERAmbient / AODirect
+	const float AO = (ERIsFoliage(GB) || !bUseSSAO) ? GB.GBufferAO : min(ERSSAOTexture.Load(P).r, GB.GBufferAO);
+	const float3 F = bGrass ? ERGrassSunFactor(GB, SvPosition) : 1;
+	OutColor = float4(Base + Sun * F * AO, C.a);
+}

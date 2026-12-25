@@ -1,0 +1,13 @@
+// Warm scatter on iron-red silk and narrow reflected flame crests at the lower folds.
+float x=Rest.x,y=Rest.y,z=Rest.z;
+float az=atan2(-x,y+.01);
+float t=Shot/24.;
+float red=smoothstep(754.,781.,Shot);
+float undulate=sin(az*6.+z*.08-3.9*t)+.58*sin(az*11.-.25*z+5.2*t);
+float fine=sin(az*20.+z*.46-6.2*t+1.6*undulate);
+float rim=1.-smoothstep(4.,39.+8.*undulate,z);
+float fire=pow(saturate(.44+.30*undulate+.17*fine),3.);
+float edge=exp(-abs(z-16.-6.*undulate-2.*fine)*.77);
+float light=red*IsHem*(rim*(.22+2.5*fire)+edge*1.25*(.23+.77*fire));
+float bounce=red*(.29+.63*abs(sin(az*6.+.031*z+.68*undulate)))*smoothstep(13.,34.,length(Rest.xy));
+return float3(.0145,.0011,.00038)+float3(1.,.012,.0025)*(light+.055*bounce);

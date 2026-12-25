@@ -1,0 +1,196 @@
+// ER local fog volumes (GXFogVolume_noShadowingAndLiteAttenuateLight), port of u2/fogvolumes/source/ERFogVolume_spec.hlsl.
+// v1: half-res march (MRT: (L,T) + view z) then bilateral upscale + composite One/SrcAlpha after ERFog. No blur / edge re-march yet.
+// Space: ER map-local metres, Y up: p_er = (ue.x, ue.z, -ue.y)/100.
+#include "/Engine/Private/Common.ush"
+#include "/Engine/Private/DeferredShadingCommon.ush"
+
+#define FV_MAX 4
+#define FV_STRIDE 14
+float4 VolumeData[FV_MAX * FV_STRIDE];
+int NumVolumes;
+float3 CamPosER;
+float3 CamFwdER;
+float NearClipM;
+float TimeS;
+float K;
+float2 HalfSize;
+int2 ViewMin;
+Texture3D NoiseTexture;
+Texture2D EdgeTexture;
+Texture2D DitherTexture;
+SamplerState WrapLinear;
+Texture2D HalfFog;
+Texture2D HalfViewZ;
+
+struct FVol
+{
+	float4x4 InvWorld; float3 Center; float Intensity; float3 Ext; float NearFadeMin; float3 ScrollSpeed; float InvNearFade;
+	float3 InjColor; float EdgeFadeDist; float3 InjOpp; float EdgeFadeExp; float3 InjDir; float HeightFallOff; float3 Fixed; float HeightBaseY;
+	float InvHeightRange, Freq, Lac, Gain, Offset, Threshold, ScrollScale, StepMin, MaxSamples, SuspendedT, bNearClip;
+};
+
+FVol LoadVol(int k)
+{
+	const int b = k * FV_STRIDE;
+	FVol V;
+	V.InvWorld = float4x4(VolumeData[b + 0], VolumeData[b + 1], VolumeData[b + 2], VolumeData[b + 3]);
+	V.Center = VolumeData[b + 4].xyz; V.Intensity = VolumeData[b + 4].w;
+	V.Ext = VolumeData[b + 5].xyz; V.NearFadeMin = VolumeData[b + 5].w;
+	V.ScrollSpeed = VolumeData[b + 6].xyz; V.InvNearFade = VolumeData[b + 6].w;
+	V.InjColor = VolumeData[b + 7].xyz; V.EdgeFadeDist = VolumeData[b + 7].w;
+	V.InjOpp = VolumeData[b + 8].xyz; V.EdgeFadeExp = VolumeData[b + 8].w;
+	V.InjDir = VolumeData[b + 9].xyz; V.HeightFallOff = VolumeData[b + 9].w;
+	V.Fixed = VolumeData[b + 10].xyz; V.HeightBaseY = VolumeData[b + 10].w;
+	V.InvHeightRange = VolumeData[b + 11].x; V.Freq = VolumeData[b + 11].y; V.Lac = VolumeData[b + 11].z; V.Gain = VolumeData[b + 11].w;
+	V.Offset = VolumeData[b + 12].x; V.Threshold = VolumeData[b + 12].y; V.ScrollScale = VolumeData[b + 12].z; V.StepMin = VolumeData[b + 12].w;
+	V.MaxSamples = VolumeData[b + 13].x; V.SuspendedT = VolumeData[b + 13].y; V.bNearClip = VolumeData[b + 13].z;
+	return V;
+}
+
+float FVDensity(FVol V, float3 P)
+{
+	const float3 l = mul(float4(P, 1), V.InvWorld).xyz;
+	if (1.0 < (l.y + 1) * 0.5) return 0;
+	const float3 t = TimeS * V.ScrollSpeed;
+	const float3 u = 0.5 * (P - V.Center) + 0.5;
+	const float n1 = NoiseTexture.SampleLevel(WrapLinear, (u + t) * V.Freq, 0).r;
+	const float3 s = sign(V.Ext * l);
+	const float3 dist = abs(s * V.Ext * (l - s));
+	const float dmin = min(dist.x, min(dist.y, dist.z));
+	float e = 1;
+	if (dmin < V.EdgeFadeDist)
+	{
+		float e0 = saturate(dist.x / V.EdgeFadeDist) * saturate(dist.y / V.EdgeFadeDist) * saturate(dist.z / V.EdgeFadeDist);
+		float2 nuv;
+		if (dist.x == dmin) nuv = float2(l.y, l.z) * 0.5 * s.x + 0.5;
+		else if (dist.y == dmin) nuv = float2(l.z, l.x) * 0.5 * s.y + 0.5;
+		else nuv = float2(l.x, l.y) * 0.5 * s.z + 0.5;
+		e0 *= EdgeTexture.SampleLevel(WrapLinear, nuv, 0).r + 0.5;
+		e = exp2(log2(saturate(e0)) * V.EdgeFadeExp);
+	}
+	const float n1e = n1 * e;
+	if (V.Threshold > n1e) return 0;
+	const float f2 = V.Lac * V.Freq, a2 = V.Gain;
+	const float3 t2 = V.ScrollScale * t;
+	const float n2 = NoiseTexture.SampleLevel(WrapLinear, (u + t2) * f2, 0).r * a2;
+	const float acc = (n2 + n1e) * e;
+	const float f3 = V.Lac * f2, a3 = V.Gain * a2;
+	const float3 t3 = V.ScrollScale * t2;
+	const float n3 = NoiseTexture.SampleLevel(WrapLinear, (u + t3) * f3, 0).r * a3;
+	float rho = max(0, (n3 + acc + V.Offset) * e) * V.Intensity;
+	if (V.InvHeightRange > 0) rho *= saturate(exp2(log2(V.InvHeightRange * abs(P.y - V.HeightBaseY)) * V.HeightFallOff));
+	return rho;
+}
+
+float4 FVMarch(FVol V, float3 Dir, float SceneViewZ, float EntryT, float2 SvPos)
+{
+	const float cosv = dot(Dir, CamFwdER);
+	float3 P0 = CamPosER + Dir * EntryT;
+	if (V.bNearClip > 0) P0 = CamPosER + Dir * (NearClipM / abs(cosv) + 0.01);
+	if (length(P0 - CamPosER) < V.NearFadeMin) P0 = CamPosER + Dir * V.NearFadeMin;
+	const float3 l0 = mul(float4(P0, 1), V.InvWorld).xyz;
+	const float3 dl = mul(float4(Dir, 0), V.InvWorld).xyz;
+	const float3 sg = sign(dl);
+	float tExit = 3.402823e38;
+	if (dl.x != 0) tExit = min(tExit, (sg.x - l0.x) / dl.x);
+	if (dl.y != 0) tExit = min(tExit, (sg.y - l0.y) / dl.y);
+	if (dl.z != 0) tExit = min(tExit, (sg.z - l0.z) / dl.z);
+	const float sceneDist = SceneViewZ / cosv;
+	const float len = min(sceneDist - length(P0 - CamPosER), tExit);
+	const float stp = max(len / V.MaxSamples, V.StepMin);
+	const float nf = floor(len / stp + 0.01);
+	if (!(nf > 0)) return float4(0, 0, 0, 1);
+	const uint n = (uint)min(nf, 64.0);
+	const float c = dot(V.InjDir, Dir);
+	const float3 S = V.Fixed + (V.InjColor * (0.5 + 0.5 * c) + V.InjOpp * (0.5 - 0.5 * c)) * 0.1591549;
+	const float dith = DitherTexture.Load(int3(int2(SvPos) & 3, 0)).r;
+	float3 P = P0 + Dir * (dith * stp);
+	float3 L = 0;
+	float T = 1;
+	LOOP for (uint i = 0; i < n; ++i)
+	{
+		const float rho = FVDensity(V, P);
+		if (rho != 0)
+		{
+			const float fade = saturate((length(P - CamPosER) - V.NearFadeMin) * V.InvNearFade);
+			const float a = exp2(-1.442695 * stp * rho);
+			L += fade * T * (1 - a) * S;
+			T *= 1 + fade * (a - 1);
+			if (T <= V.SuspendedT) break;
+		}
+		P += Dir * stp;
+	}
+	return float4(L, T);
+}
+
+bool FVCover(FVol V, float3 Dir, float SceneViewZ, out float EntryT)
+{
+	const float3 o = mul(float4(CamPosER, 1), V.InvWorld).xyz;
+	const float3 dl = mul(float4(Dir, 0), V.InvWorld).xyz;
+	const float3 inv = 1 / dl;
+	const float3 ta = (-1 - o) * inv, tb = (1 - o) * inv;
+	const float3 tmin3 = min(ta, tb), tmax3 = max(ta, tb);
+	const float t0 = max(tmin3.x, max(tmin3.y, tmin3.z));
+	const float t1 = min(tmax3.x, min(tmax3.y, tmax3.z));
+	EntryT = t0;
+	const float cosv = dot(Dir, CamFwdER);
+	if (!(t1 > t0)) return false;
+	if (V.bNearClip > 0) return t1 * cosv > NearClipM;
+	return t0 * cosv > NearClipM && t0 * cosv <= SceneViewZ;
+}
+
+float3 RayDirER(float2 ScreenPos)
+{
+	const float3 TW = mul(float4(ScreenPos, 1, 1), View.ScreenToTranslatedWorld).xyz - View.TranslatedWorldCameraOrigin;
+	return normalize(float3(TW.x, TW.z, -TW.y));
+}
+
+// half-res: (L, T) and view z (m), ER point-downsampled depth
+void HalfPS(float4 SvPosition : SV_POSITION, out float4 OutFog : SV_Target0, out float4 OutZ : SV_Target1)
+{
+	const int2 HP = int2(SvPosition.xy);
+	const int2 FullPix = ViewMin + HP * 2;
+	const float SceneZ = ConvertFromDeviceZ(SceneTexturesStruct.SceneDepthTexture.Load(int3(FullPix, 0)).r) * 0.01;
+	const float2 UV = (HP + 0.5) / HalfSize;
+	const float2 ScreenPos = float2(UV.x * 2 - 1, 1 - UV.y * 2);
+	const float3 Dir = RayDirER(ScreenPos);
+	float3 L = 0;
+	float T = 1;
+	for (int k = 0; k < NumVolumes; ++k)
+	{
+		const FVol V = LoadVol(k);
+		float Entry;
+		if (!FVCover(V, Dir, SceneZ, Entry)) continue;
+		const float4 r = FVMarch(V, Dir, SceneZ, Entry, SvPosition.xy);
+		L = r.rgb + r.a * L;
+		T = r.a * T;
+	}
+	OutFog = float4(L, T);
+	OutZ = float4(SceneZ, 0, 0, 0);
+}
+
+// full-res bilateral upscale + composite: SceneColor = SceneColor * T + K * L * PreExposure (blend One, SrcAlpha)
+void CompositePS(float4 SvPosition : SV_POSITION, out float4 OutColor : SV_Target0)
+{
+	const int2 Pix = int2(SvPosition.xy);
+	const float Z0 = ConvertFromDeviceZ(SceneTexturesStruct.SceneDepthTexture.Load(int3(Pix, 0)).r) * 0.01;
+	const float2 HalfPos = (Pix - ViewMin + 0.5) * 0.5;
+	const int2 B = int2(floor(HalfPos - 0.5));
+	const float2 F = HalfPos - 0.5 - B;
+	const int2 MaxP = int2(HalfSize) - 1;
+	float4 Acc = 0; float Ws = 0;
+	UNROLL for (int j = 0; j < 2; ++j)
+	{
+		UNROLL for (int i = 0; i < 2; ++i)
+		{
+			const int2 P = clamp(B + int2(i, j), 0, MaxP);
+			const float Zi = HalfViewZ.Load(int3(P, 0)).r;
+			const float Bw = (i ? F.x : 1 - F.x) * (j ? F.y : 1 - F.y);
+			const float W = Bw / (abs(Zi / max(Z0, 1e-3) - 1) + 0.01);
+			Acc += W * HalfFog.Load(int3(P, 0));
+			Ws += W;
+		}
+	}
+	const float4 R = Acc / max(Ws, 1e-6);
+	OutColor = float4(R.rgb * K * View.PreExposure, R.a);
+}

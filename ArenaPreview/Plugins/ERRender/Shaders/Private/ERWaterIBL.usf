@@ -1,0 +1,71 @@
+// EM-001 W1 (2026-11-17): the ER water shaders light their reflection with g_IBLTexture / g_IBLTexture2 (the envmap probe of the
+// camera's area, two time slots). Fill one cube face of RT_ER_WaterIBL (UE world directions) with that probe, slot-blended, in ER
+// radiance (x SpecColorScale as in ERRegion.usf); the water materials sample it instead of a UE sky light.
+#include "/Engine/Private/Common.ush"
+
+int FaceIndex;
+float FaceSize;
+float InterpRatio;
+float SpecColorScale;
+float Lod;
+TextureCube Cube0;
+TextureCube Cube1;
+SamplerState CubeSampler;
+
+float3 UEToGame(float3 V) { return float3(V.x, V.z, -V.y); }
+
+// D3D cube face convention (UE TextureCube): face, uv in [-1, 1] -> direction
+float3 FaceDir(int F, float2 P)
+{
+	if (F == 0) return float3(1, -P.y, -P.x);
+	if (F == 1) return float3(-1, -P.y, P.x);
+	if (F == 2) return float3(P.x, 1, P.y);
+	if (F == 3) return float3(P.x, -1, -P.y);
+	if (F == 4) return float3(P.x, -P.y, 1);
+	return float3(-P.x, -P.y, -1);
+}
+
+void MainPS(float4 SvPosition : SV_POSITION, out float4 OutColor : SV_Target0)
+{
+	const float2 P = (float2(SvPosition.x - FaceIndex * FaceSize, SvPosition.y) / FaceSize) * 2 - 1;	// strip: face f at x in [f S, (f+1) S)
+	const float3 G = UEToGame(normalize(FaceDir(FaceIndex, P)));
+	const float3 C = (1 - InterpRatio) * Cube0.SampleLevel(CubeSampler, G, Lod).rgb + InterpRatio * Cube1.SampleLevel(CubeSampler, G, Lod).rgb;
+	OutColor = float4(max(C * SpecColorScale, 0), 1);
+}
+
+// EM-001 11-17: ER water shaders light their diffuse with g_IrradianceVolume(2)X/Y/Z/W (L1 SH set of the map probe volume). Texel
+// x = 0..3 of RT_ER_WaterSH = decoded coefficient X, Y, Z, W (ER radiance) at UVW, time-slot blended. The water material feeds
+// them back into ER's decode with a = 0.45 (scale 1), so ER's per-pixel L1 evaluation (normal, enable, scale) runs unchanged.
+float3 UVW;
+Texture3D Iv0X; Texture3D Iv0Y; Texture3D Iv0Z; Texture3D Iv0W;
+Texture3D Iv1X; Texture3D Iv1Y; Texture3D Iv1Z; Texture3D Iv1W;
+SamplerState IvSampler;
+
+float3 DecodeIv(float4 T) { return (T.rgb - 0.5) * (2.0 * exp2(20.0 * (T.a - 0.5))); }
+
+void MainSHPS(float4 SvPosition : SV_POSITION, out float4 OutColor : SV_Target0)
+{
+	const int K = (int)SvPosition.x;
+	float4 A, B;
+	if (K == 0) { A = Iv0X.SampleLevel(IvSampler, UVW, 0); B = Iv1X.SampleLevel(IvSampler, UVW, 0); }
+	else if (K == 1) { A = Iv0Y.SampleLevel(IvSampler, UVW, 0); B = Iv1Y.SampleLevel(IvSampler, UVW, 0); }
+	else if (K == 2) { A = Iv0Z.SampleLevel(IvSampler, UVW, 0); B = Iv1Z.SampleLevel(IvSampler, UVW, 0); }
+	else { A = Iv0W.SampleLevel(IvSampler, UVW, 0); B = Iv1W.SampleLevel(IvSampler, UVW, 0); }
+	OutColor = float4((1 - InterpRatio) * DecodeIv(A) + InterpRatio * DecodeIv(B), 1);
+}
+
+// EM-001 11-18: ER's g_PrevFrameTexture (SampleColor1PS, end of frame): this frame's fogged linear scene colour, bilinearly scaled
+// into RT_ER_RLRPrev (half resolution, ER 800 x 450); the water materials' RLR ray march reads it next frame (Docs/Rendering/er-ocean4-rlr.md)
+Texture2D PrevSceneColor;
+SamplerState PrevSampler;
+float2 PrevUVMin;
+float2 PrevUVSize;
+float2 PrevInvTarget;
+float PrevInvPreExposure;
+
+void MainPrevPS(float4 SvPosition : SV_POSITION, out float4 OutColor : SV_Target0)
+{
+	const float2 UV = PrevUVMin + SvPosition.xy * PrevInvTarget * PrevUVSize;
+	const float3 C = PrevSceneColor.SampleLevel(PrevSampler, UV, 0).rgb * PrevInvPreExposure;
+	OutColor = float4(any(isnan(C)) ? 0 : C, 1);
+}

@@ -1,0 +1,10 @@
+float z=Rest.z;
+float x=Rest.x,y=Rest.y;
+float pony=smoothstep(6.,12.,-y)*(1.-smoothstep(147.,168.,z));
+float bangs=(1.-smoothstep(148.,161.,z))*smoothstep(3.5,7.,abs(x))*(1.-smoothstep(3.,8.,-y));
+float w=Shot*.281+z*.19+.18*x+.43*sin(.13*Shot);
+float f=sin(.41*Shot+1.13*x+.22*z-.31*y);
+float3 across=float3(-.305695,.952129,0.);
+float3 back=float3(-.952129,-.305695,0.);
+float3 up=float3(0.,0.,1.);
+return WindScale*(pony*(across*(.52*sin(w)+.24*f)+back*(.44+.36*cos(w))+.26*up*f)+bangs*(back*(.26+.20*f)+across*.24*cos(.89*w)));

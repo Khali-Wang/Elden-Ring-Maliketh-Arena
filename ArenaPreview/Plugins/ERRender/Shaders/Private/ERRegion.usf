@@ -1,0 +1,100 @@
+// ER envmap region draw (GXEnvMapRegion[Box][DiffSpc][Lerp]), ART001 U2.
+// Shader-exact port of u1/validation/source/verify.py env_region (verified vs ER within 1 ULP on 96-100% of pixels).
+// Painter's order on the CPU side; blend SrcAlpha/InvSrcAlpha into RT0 = specular radiance, RT1 = irradiance (game units).
+#include "/Engine/Private/Common.ush"
+#include "/Engine/Private/DeferredShadingCommon.ush"
+
+float4x4 TranslatedWorldToLocal;	// UE translated world (cm) -> box local [-1,1]^3
+float4x4 InvWorld;				// game world -> box local (rotation part used for the IV offset)
+float3 Extents;
+float InvFade;
+float FadeRate;
+float3 IvDims;
+float3 Jacobian;
+float4 ShLum0;
+float4 ShLum1;
+float InterpRatio;
+float SpecColorScale;
+float DiffuseColorScale;
+float MipNum;
+float SunGlossScale;
+
+Texture3D Iv0X; Texture3D Iv0Y; Texture3D Iv0Z; Texture3D Iv0W;
+Texture3D Iv1X; Texture3D Iv1Y; Texture3D Iv1Z; Texture3D Iv1W;
+SamplerState IvSampler;
+TextureCube Cube0;
+TextureCube Cube1;
+SamplerState CubeSampler;
+
+static const float3 LUM601 = float3(0.29891, 0.58661, 0.11448);
+
+float3 UEToGame(float3 V) { return float3(V.x, V.z, -V.y); }
+
+float3 DecodeIv(float4 T) { return (T.rgb - 0.5) * (2.0 * exp2(20.0 * (T.a - 0.5))); }
+
+struct FL1 { float3 X; float3 Y; float3 Z; float3 W; };
+
+FL1 SampleSet0(float3 UVW)
+{
+	FL1 C;
+	C.X = DecodeIv(Iv0X.SampleLevel(IvSampler, UVW, 0)); C.Y = DecodeIv(Iv0Y.SampleLevel(IvSampler, UVW, 0));
+	C.Z = DecodeIv(Iv0Z.SampleLevel(IvSampler, UVW, 0)); C.W = DecodeIv(Iv0W.SampleLevel(IvSampler, UVW, 0));
+	return C;
+}
+
+FL1 SampleSet1(float3 UVW)
+{
+	FL1 C;
+	C.X = DecodeIv(Iv1X.SampleLevel(IvSampler, UVW, 0)); C.Y = DecodeIv(Iv1Y.SampleLevel(IvSampler, UVW, 0));
+	C.Z = DecodeIv(Iv1Z.SampleLevel(IvSampler, UVW, 0)); C.W = DecodeIv(Iv1W.SampleLevel(IvSampler, UVW, 0));
+	return C;
+}
+
+float3 EvalL1(float3 N, FL1 C) { return max(N.x * C.X + N.y * C.Y + N.z * C.Z + C.W, 0); }
+
+float LumRatio(float3 H, FL1 C, float4 ShL)
+{
+	if (ShL.w <= 0) { return 1; }
+	return dot(EvalL1(H, C), LUM601) / (max(0, dot(H, ShL.xyz) + ShL.w) + 1e-5);
+}
+
+void MainPS(float4 SvPosition : SV_POSITION, out float4 OutSpec : SV_Target0, out float4 OutIrr : SV_Target1)
+{
+	const float2 BufferUV = SvPositionToBufferUV(SvPosition);
+	// PF-003 R2: box test on scene depth first; the full GBuffer is fetched only for pixels inside the box (same result: the depth
+	// GetGBufferData returns is CalcSceneDepth of the same UV, and every rejected pixel was discarded before as well)
+	const float SceneDepth = CalcSceneDepth(BufferUV);
+	if (SceneDepth > 1e8) { discard; }
+
+	const float2 ScreenPos = SvPositionToScreenPosition(SvPosition).xy;
+	const float3 TW = mul(float4(ScreenPos * SceneDepth, SceneDepth, 1), View.ScreenToTranslatedWorld).xyz;
+	const float3 Loc = mul(float4(TW, 1), TranslatedWorldToLocal).xyz;
+	const float3 DE = Extents * (1 - abs(Loc));
+	const float D = min(DE.x, min(DE.y, DE.z));
+	if (D < 0) { discard; }
+
+	FGBufferData GB = GetGBufferData(BufferUV, false);
+	if (GB.ShadingModelID == SHADINGMODELID_UNLIT) { discard; }
+	const float A = FadeRate * smoothstep(0, 1, saturate(D * InvFade));
+
+	const float3 N = UEToGame(normalize(GB.WorldNormal));
+	const float3 V = UEToGame(normalize(View.TranslatedWorldCameraOrigin - TW));
+	const float3 R = 2 * dot(N, V) * N - V;
+	const float Gloss = saturate(Square((1 - GB.Roughness) / 0.95) / SunGlossScale);
+
+	const float3 Off = normalize(mul(float4(N, 0), InvWorld).xyz) / IvDims;
+	const float3 UVW = ((Loc + 1) * 0.5 - 0.5) * Jacobian + 0.5 + Off;
+	const FL1 C0 = SampleSet0(UVW);
+	const FL1 C1 = SampleSet1(UVW);
+	const float r = InterpRatio;
+	const float3 E = ((1 - r) * EvalL1(N, C0) + r * EvalL1(N, C1)) * DiffuseColorScale;
+
+	const float3 H = 0.5 * R;
+	const float Ratio = (1 - r) * LumRatio(H, C0, ShLum0) + r * LumRatio(H, C1, ShLum1);
+	const float Lod = min(MipNum, MipNum - MipNum * Gloss);
+	const float3 Cube = (1 - r) * Cube0.SampleLevel(CubeSampler, R, Lod).rgb + r * Cube1.SampleLevel(CubeSampler, R, Lod).rgb;
+	const float3 S = max(Cube * SpecColorScale, 0) * Ratio;
+
+	OutSpec = float4(S, A);
+	OutIrr = float4(max(E, 0), A);
+}

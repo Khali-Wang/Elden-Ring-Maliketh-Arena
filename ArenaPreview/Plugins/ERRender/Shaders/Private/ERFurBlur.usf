@@ -1,0 +1,182 @@
+// ER FurBlur (GPARAM FurBlur, motion-blur chain 1), LD-004 furblur/README.md: a fixed fake velocity ("FurDir") on the tornado pixels
+// (custom stencil FurStencil) reconstructed by ER's motion-blur passes (Pack -> DownSample KeepMaxLength -> Dilate X/Y -> 9-tap
+// bidirectional reconstruction), before TSR as ER's chain 1 runs before TempAA.
+// FurDir v1 = README 9.3 option A (analytic): W = FurLen * normalize(wr r + wt t + wu up) around the tornado axis (median 3.9 deg off
+// ER's exact tangent-frame formula), FurDir = uv(P) - uv(P + W). Vectors are kept normalised to the chain-1 maximum length
+// (0.1 x view height, isotropic in pixels) instead of ER's RGB10A2 encoding.
+#include "/Engine/Private/Common.ush"
+#include "/Engine/Private/DeferredShadingCommon.ush"
+
+Texture2D SourceTexture;
+Texture2D PackTexture;
+Texture2D TileTexture;
+SamplerState PointSampler;
+SamplerState LinearSampler;
+float2 ViewMin;			// render pixels
+float2 ViewSize;
+float2 BufferInvSize;	// 1 / scene texture extent
+float2 HalfSize;
+float2 TileSize;
+int FurStencil;
+float3 PivotTW;			// tornado axis point, translated world
+float FurLen;			// cm
+float3 FurWeights;		// (radial, tangential, up)
+int2 DilateAxis;
+
+static const float MaxLen = 0.1;			// chain 1 g_vVelocityEncode: 0.1 x view height
+static const float SkipLen = 1.0 / 360.0;	// g_vMotionBlurIntensity.w
+static const float StepFrac = 0.0625;	// ER g_LoopParam.x 0.125 with 4 taps; 8 taps over the same span (LD-004: smooth steps without TAA)
+static const float DepthReject = 88.0385;	// g_vLogDepthScaleOffset.z
+static const int DilateR = 4;				// g_AdaptiveCollectRange.x
+static const int Taps = 8;					// ER g_AdaptiveCollectRange.w = 4; doubled, same span
+static const float SkyDepthCm = 150000.0;	// pixels beyond 1.5 km count as ER's storm shells (stencil 40)
+
+float LogDepth(float DepthCm) { return 0.0567933 * log2(max(DepthCm * 0.01, 0.05)) + 0.2453468; }
+
+bool IsFur(int2 Px)
+{
+	const uint Stencil = SceneTexturesStruct.CustomStencilTexture.Load(int3(Px, 0)) STENCIL_COMPONENT_SWIZZLE;
+	if (Stencil != (uint)FurStencil)
+	{
+		return false;
+	}
+	const float CustomZ = SceneTexturesStruct.CustomDepthTexture.Load(int3(Px, 0)).r;
+	const float SceneZ = SceneTexturesStruct.SceneDepthTexture.Load(int3(Px, 0)).r;
+	return CustomZ >= SceneZ * 0.999;	// the stencil surface is the visible one (reversed Z)
+}
+
+float2 ViewUVOf(float3 PTW)
+{
+	const float4 C = mul(float4(PTW, 1), View.TranslatedWorldToClip);
+	return C.xy / C.w * float2(0.5, -0.5) + 0.5;
+}
+
+// half res: normalised FurDir (|v| <= 1) of the farthest of the 2x2 render pixels (ER 66034 half depth), log depth
+void PackPS(float4 SvPosition : SV_POSITION, out float4 OutColor : SV_Target0)
+{
+	const int2 H = int2(SvPosition.xy);
+	int2 Best = int2(ViewMin) + H * 2;
+	float BestZ = 1e30;
+	float FarDepth = 0;
+	bool bFur = false;
+	UNROLL for (int j = 0; j < 2; ++j)
+	{
+		UNROLL for (int i = 0; i < 2; ++i)
+		{
+			const int2 Px = min(int2(ViewMin) + H * 2 + int2(i, j), int2(ViewMin + ViewSize) - 1);
+			const float Z = SceneTexturesStruct.SceneDepthTexture.Load(int3(Px, 0)).r;
+			const float D = ConvertFromDeviceZ(Z);
+			FarDepth = max(FarDepth, D);
+			if (IsFur(Px) && Z < BestZ)
+			{
+				BestZ = Z; Best = Px; bFur = true;
+			}
+		}
+	}
+	float2 V = 0;
+	if (bFur)
+	{
+		const float D = ConvertFromDeviceZ(BestZ);
+		const float2 ScreenPos = ((float2(Best) + 0.5 - ViewMin) / ViewSize * 2 - 1) * float2(1, -1);
+		const float3 RayTW = mul(float4(ScreenPos, 1, 1), View.ScreenToTranslatedWorld).xyz - View.TranslatedWorldCameraOrigin;
+		const float3 P = View.TranslatedWorldCameraOrigin + RayTW * D;
+		const float2 R2 = P.xy - PivotTW.xy;
+		const float2 R = R2 * rsqrt(max(dot(R2, R2), 1e-6));
+		const float3 W = FurLen * normalize(FurWeights.x * float3(R, 0) + FurWeights.y * float3(-R.y, R.x, 0) + FurWeights.z * float3(0, 0, 1));
+		const float2 Duv = ViewUVOf(P) - ViewUVOf(P + W);
+		V = float2(Duv.x * ViewSize.x / ViewSize.y, Duv.y) / MaxLen;	// view-height units / max length
+		const float L2 = dot(V, V);
+		V *= L2 > 1 ? rsqrt(L2) : 1;
+		FarDepth = D;
+	}
+	OutColor = float4(V, LogDepth(FarDepth), 0);
+}
+
+// quarter res tile: mean vector of the 2x2 half pixels, max length
+void DownPS(float4 SvPosition : SV_POSITION, out float4 OutColor : SV_Target0)
+{
+	const int2 T = int2(SvPosition.xy);
+	float2 Sum = 0;
+	float MaxL = 0;
+	UNROLL for (int j = 0; j < 2; ++j)
+	{
+		UNROLL for (int i = 0; i < 2; ++i)
+		{
+			const float2 V = PackTexture.Load(int3(min(T * 2 + int2(i, j), int2(HalfSize) - 1), 0)).xy;
+			Sum += V;
+			MaxL = max(MaxL, length(V));
+		}
+	}
+	OutColor = float4(Sum * 0.25, MaxL, 0);
+}
+
+// adaptive dilate along DilateAxis: only neighbours whose max length reaches this tile
+void DilatePS(float4 SvPosition : SV_POSITION, out float4 OutColor : SV_Target0)
+{
+	const int2 T = int2(SvPosition.xy);
+	float2 Sum = 0;
+	float MaxL = 0;
+	float N = 0;
+	UNROLL for (int i = -DilateR; i <= DilateR; ++i)
+	{
+		const float3 S = TileTexture.Load(int3(clamp(T + i * DilateAxis, 0, int2(TileSize) - 1), 0)).xyz;
+		if (abs(i) <= TileSize.y * MaxLen * S.z)
+		{
+			Sum += S.xy; MaxL = max(MaxL, S.z); N += 1;
+		}
+	}
+	OutColor = float4(Sum / max(N, 1), MaxL, 0);
+}
+
+float3 SceneAt(float2 VUV)
+{
+	const float2 Lo = (ViewMin + 0.5) * BufferInvSize, Hi = (ViewMin + ViewSize - 0.5) * BufferInvSize;
+	return SourceTexture.SampleLevel(LinearSampler, clamp((ViewMin + VUV * ViewSize) * BufferInvSize, Lo, Hi), 0).rgb;
+}
+
+// full res, stencil pixels only: 9-tap bidirectional reconstruction (ER MotionBlur_WriteMotionBlurPS[Reconstruction][Bidir])
+void ReconstructPS(float4 SvPosition : SV_POSITION, out float4 OutColor : SV_Target0)
+{
+	const int2 Px = int2(SvPosition.xy);
+	// ER's stencil 40 also covers the storm shells / cloud wall behind the tornado, so the streaks spill over its silhouette onto the
+	// sky: reconstruct on fur pixels and on far (sky) pixels; samples only count where their own FurDir reaches (Cov)
+	const float PixDepth = ConvertFromDeviceZ(SceneTexturesStruct.SceneDepthTexture.Load(int3(Px, 0)).r);
+	if (!IsFur(Px) && PixDepth < SkyDepthCm)
+	{
+		discard;
+	}
+	const float2 VUV = (SvPosition.xy - ViewMin) / ViewSize;
+	const float3 C0 = SceneAt(VUV);
+	const float3 T = TileTexture.SampleLevel(LinearSampler, VUV * (ViewSize * 0.25) / TileSize, 0).xyz;
+	if (T.z * 0.5 < SkipLen || dot(T.xy, T.xy) < 1e-12)
+	{
+		OutColor = float4(C0, 0);
+		return;
+	}
+	const float2 PackScale = (ViewSize * 0.5) / HalfSize;
+	const float3 Cc = PackTexture.SampleLevel(PointSampler, VUV * PackScale, 0).xyz;
+	const float2 Dir = normalize(T.xy);
+	const float StepN = T.z * StepFrac;								// normalised units per step
+	const float2 StepUV = Dir * StepN * MaxLen * float2(ViewSize.y / ViewSize.x, 1);
+	const float Vc2 = dot(Cc.xy, Cc.xy);
+	float3 Acc = C0;
+	float Wsum = 1;
+	UNROLL for (int k = 1; k <= Taps; ++k)
+	{
+		UNROLL for (int s = 0; s < 2; ++s)
+		{
+			const float Sgn = s == 0 ? 1.0 : -1.0;
+			const float2 P = saturate(VUV + Sgn * k * StepUV);
+			const float3 Col = SceneAt(P);
+			const float3 Sp = PackTexture.SampleLevel(PointSampler, P * PackScale, 0).xyz;
+			const float Wd = saturate(1 - (Sp.z - Cc.z) * DepthReject);
+			const float Vs2 = dot(Sp.xy, Sp.xy);
+			const float R = sqrt(min(Vc2, Vs2) / (max(Vc2, Vs2) + 1e-6));
+			const float W = lerp(R, 1.0, Wd);
+			const float Cov = saturate(1 - 1.5 * k * StepN / sqrt(Vs2 + 1e-6));
+			Acc += W * Cov * Col;
+			Wsum += W * Cov;
+		}
+	}
+	OutColor = float4(Acc / Wsum, 0);
+}

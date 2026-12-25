@@ -1,0 +1,144 @@
+// ERAntiTile.ush -- terrain anti-tiling (2026-11-18, terrain/grass side line, design: terrain-antitile-design-20261118.md)
+//
+// The ER terrain masters (M[AMSN_V][Mb4][3Mask][Far_AN] family) tile every layer texture on one UV set with no rotation or
+// randomisation, so each texture's features line up on a fixed lattice (Limgrave: 3.41 m edge noise, 1.71 m base layer,
+// 25.6 m far normal). ER itself looks like that; this replaces a texture fetch with hex-tiling (Mikkelsen 2022, "Practical
+// Real-Time Hex-Tiling"): the UV plane is cut into a triangle grid, each grid vertex gets a hashed random UV offset, and the
+// three offset fetches are blended with sharpened barycentric weights. Offset only (no rotation): normal maps stay valid
+// without re-rotating tangent-space xy, and texture statistics (mean / contrast) are kept.
+//
+// Textures that share a UV transform (same ST row) get the same cells and offsets, so a layer's colour and normal stay paired.
+// Included by the terrain master Custom node (IncludeFilePaths "/ERRenderShaders/Private/ERAntiTile.ush").
+//
+// Mode: 0 = always fetch; 1 = near-set texture (skipped when the near/far blend f >= 1, i.e. beyond the far distance);
+//       2 = far-set texture (skipped when f <= 0). The ER blend is (far - near) * f + near, so a skipped term's value is never used.
+// AT  : material parameter ER_AntiTile. 0 = the original single fetch (bit-identical texel), 1 = hex-tiled.
+// g   : grid coordinate (SOW 2026-11-21). The hex cells and their random offsets are taken from g, not from uv: the ground mesh
+//       UV0 restarts every 512 m block, so cells taken from uv broke along every block edge (a straight seam). g = world XY / 512 m
+//       times the texture's ST scale is continuous across blocks and has the same density as uv; the fetch itself still uses uv
+//       (+ the cell offset), and because ST is an integer the texture is continuous across the block edge.
+
+#pragma once
+
+#define ERAT_CELLS     0.5      // hex grid frequency in texture tiles (triangle edge ~ 0.58 tile)
+#define ERAT_SHARP     3.0      // barycentric weight sharpening exponent
+#define ERAT_MINW      0.02     // fetches with a smaller weight are skipped
+
+float2 ERAT_Hash(float2 p)
+{
+	// integer hash (grid vertices are integers; world-sized coordinates reach ~1e4, where sin() hashing loses precision)
+	uint2 q = uint2(int2(p) + 65536);
+	uint h = q.x * 1597334677u ^ q.y * 3812015801u;
+	h = (h ^ (h >> 15)) * 2246822519u;
+	h ^= h >> 13;
+	return float2(h & 0xFFFFu, h >> 16) * (1.0 / 65536.0);
+}
+
+void ERAT_TriangleGrid(float2 st, out float3 w, out float2 v1, out float2 v2, out float2 v3)
+{
+	st *= 2.0 * 1.7320508;                                   // 2 * sqrt(3)
+	float2 sk = float2(st.x - 0.57735027 * st.y, 1.15470054 * st.y);
+	float2 b = floor(sk);
+	float3 t = float3(frac(sk), 0.0);
+	t.z = 1.0 - t.x - t.y;
+	float s = step(0.0, -t.z);
+	float s2 = 2.0 * s - 1.0;
+	w = float3(-t.z * s2, s - t.y * s2, s - t.x * s2);
+	v1 = b + float2(s, s);
+	v2 = b + float2(s, 1.0 - s);
+	v3 = b + float2(1.0 - s, s);
+}
+
+// SOW 2026-11-21: 1 on the overworld ground blocks, whose UV0 is world XY / 512 m (planar), else 0 (cliff / AEG meshes with their own
+// UVs): there the grid stays on the UV, a world-XY grid would smear into columns on vertical faces.
+float ERAT_IsGroundD(float2 tc, float3 wp, float2 tcdx, float2 tcdy, float3 wpdx, float3 wpdy)
+{
+	const float du = length(tcdx) * 51200.0, dv = length(tcdy) * 51200.0;
+	const float dx = length(wpdx.xy), dy = length(wpdy.xy);
+	return (abs(du - dx) <= 0.05 * dx + 1e-3 && abs(dv - dy) <= 0.05 * dy + 1e-3) ? 1.0 : 0.0;
+}
+
+// one fetch with explicit screen-space UV derivatives (dx, dy)
+float4 ERAT_SampleD(Texture2D Tex, SamplerState Smp, float2 uv, float2 g, float AT, float f, int mode, float2 dx, float2 dy)
+{
+	if (mode == 1 && f >= 1.0) return float4(0, 0, 0, 0);
+	if (mode == 2 && f <= 0.0) return float4(0, 0, 0, 0);
+	if (AT <= 0.0) return Tex.SampleGrad(Smp, uv, dx, dy);
+
+	float3 w; float2 v1, v2, v3;
+	ERAT_TriangleGrid(g * ERAT_CELLS, w, v1, v2, v3);
+	w = pow(max(w, 0.0), ERAT_SHARP);
+	w = (w.x < ERAT_MINW ? float3(0, w.y, w.z) : w);
+	w = (w.y < ERAT_MINW ? float3(w.x, 0, w.z) : w);
+	w = (w.z < ERAT_MINW ? float3(w.x, w.y, 0) : w);
+	w /= max(w.x + w.y + w.z, 1e-6);
+
+	float4 c = 0;
+	[branch] if (w.x > 0) c += w.x * Tex.SampleGrad(Smp, uv + ERAT_Hash(v1), dx, dy);
+	[branch] if (w.y > 0) c += w.y * Tex.SampleGrad(Smp, uv + ERAT_Hash(v2), dx, dy);
+	[branch] if (w.z > 0) c += w.z * Tex.SampleGrad(Smp, uv + ERAT_Hash(v3), dx, dy);
+	return c;
+}
+
+// 2026-12-01 (grass, Work/WorldEditor/grass/sky): Nanite shades materials in a compute pass whose threads are remapped into 2x2 quads;
+// the quad neighbours of a 1-2 pixel wide grass blade are other triangles (ground, other blades) with unrelated UVs, so ddx/ddy of a
+// UV came out huge and the blades sampled mip 6-7 instead of ER's mip 0-2 (measured with a mip-colour texture: Nanite on 64 % mip 7,
+// Nanite off mostly mip 1-2): darker, fatter blades. Passes compiled with USE_ANALYTIC_DERIVATIVES (Nanite shading, Nanite software
+// raster) fill Parameters.TexCoords_DDX/DDY / WorldPosition_DDX/DDY per triangle; UE's own texture nodes use those. Every ERAT_Sample
+// call of the translated masters is ERAT_Sample(Tex, Smp, uv, ERAT_GRID(ST, uv), ...) with uv = ST.xy * UVk + ST.zw, so here
+// ERAT_GRID also carries ST and the fetch looks up which texture coordinate uv was made from (per component, by value) and takes
+// ST.xy times its analytic derivative. A uv that matches no texture coordinate keeps the quad derivative (the previous behaviour).
+// ERAT_Sample / ERAT_GRID / ERAT_IsGround are macros so that they can read the Custom node's Parameters at the call site.
+// Only the Nanite raster / shading passes (not ray-tracing hit groups, which also define USE_ANALYTIC_DERIVATIVES and used mip 0 before).
+#if USE_ANALYTIC_DERIVATIVES && IS_NANITE_PASS && !RAYHITGROUPSHADER && NUM_TEX_COORD_INTERPOLATORS > 0
+
+#if defined(NUM_MATERIAL_TEXCOORDS) && NUM_MATERIAL_TEXCOORDS > 0 && NUM_MATERIAL_TEXCOORDS < NUM_TEX_COORD_INTERPOLATORS
+#define ERAT_NUM_UV NUM_MATERIAL_TEXCOORDS
+#else
+#define ERAT_NUM_UV NUM_TEX_COORD_INTERPOLATORS
+#endif
+
+// ERAT_GRID returns this struct here (a float2 in the other passes): use ERAT_GRID only as the 4th argument of ERAT_Sample.
+struct FERATGrid { float2 g; float4 st; };
+FERATGrid ERAT_MakeGrid(float4 st, float2 g) { FERATGrid r; r.g = g; r.st = st; return r; }
+
+float2 ERAT_UVDeriv(float4 st, float2 uv, float2 TC[NUM_TEX_COORD_INTERPOLATORS], float2 TCD[NUM_TEX_COORD_INTERPOLATORS], float2 quad)
+{
+	// per component, the material texture coordinate (not the custom interpolator slots after them) whose ST transform reproduces uv
+	// best; within rounding tolerance only, else keep the quad derivative
+	float2 d = quad;
+	float2 best = 1e-4 * (1.0 + abs(uv));
+	UNROLL
+	for (int k = 0; k < ERAT_NUM_UV; ++k)
+	{
+		const float2 e = abs(st.xy * TC[k] + st.zw - uv);
+		if (e.x <= best.x) { d.x = st.x * TCD[k].x; best.x = e.x; }
+		if (e.y <= best.y) { d.y = st.y * TCD[k].y; best.y = e.y; }
+	}
+	return d;
+}
+
+float4 ERAT_SampleA(Texture2D Tex, SamplerState Smp, float2 uv, FERATGrid G, float AT, float f, int mode,
+	float2 TC[NUM_TEX_COORD_INTERPOLATORS], float2 TCDX[NUM_TEX_COORD_INTERPOLATORS], float2 TCDY[NUM_TEX_COORD_INTERPOLATORS])
+{
+	const float2 dx = ERAT_UVDeriv(G.st, uv, TC, TCDX, ddx(uv));
+	const float2 dy = ERAT_UVDeriv(G.st, uv, TC, TCDY, ddy(uv));
+	return ERAT_SampleD(Tex, Smp, uv, G.g, AT, f, mode, dx, dy);
+}
+
+// grid coordinate of a fetch: world XY times the texture's ST scale on ground blocks, its own UV elsewhere (needs ERAT_G / ERAT_W)
+#define ERAT_GRID(st, uv) ERAT_MakeGrid((st), (ERAT_G > 0.5 ? ERAT_W * (st).xy : (uv)))
+#define ERAT_Sample(Tex, Smp, uv, G, AT, f, mode) ERAT_SampleA(Tex, Smp, uv, G, AT, f, mode, Parameters.TexCoords, Parameters.TexCoords_DDX, Parameters.TexCoords_DDY)
+#define ERAT_IsGround(tc, wp) ERAT_IsGroundD(tc, wp, \
+	ERAT_UVDeriv(float4(1, 1, 0, 0), tc, Parameters.TexCoords, Parameters.TexCoords_DDX, ddx(tc)), \
+	ERAT_UVDeriv(float4(1, 1, 0, 0), tc, Parameters.TexCoords, Parameters.TexCoords_DDY, ddy(tc)), \
+	Parameters.WorldPosition_DDX, Parameters.WorldPosition_DDY)
+
+#else
+
+// grid coordinate of a fetch: world XY times the texture's ST scale on ground blocks, its own UV elsewhere (needs ERAT_G / ERAT_W)
+#define ERAT_GRID(st, uv) (ERAT_G > 0.5 ? ERAT_W * (st).xy : (uv))
+#define ERAT_Sample(Tex, Smp, uv, g, AT, f, mode) ERAT_SampleD(Tex, Smp, uv, g, AT, f, mode, ddx(uv), ddy(uv))
+#define ERAT_IsGround(tc, wp) ERAT_IsGroundD(tc, wp, ddx(tc), ddy(tc), ddx(wp), ddy(wp))
+
+#endif

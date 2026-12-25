@@ -1,0 +1,253 @@
+struct Field{
+ float hash(float3 a){
+    a=frac(a*float3(.1031,.1030,.0973));
+    a+=dot(a,a.yxz+33.33);
+    return frac((a.x+a.y)*a.z);
+ }
+ float noise(float3 p){
+    float3 i=floor(p),f=frac(p);f=f*f*(3.-2.*f);
+    float3 e=float3(1,0,0);
+    float4 z0=float4(hash(i),hash(i+e),hash(i+e.yxz),hash(i+e+e.yxz));
+    i.z+=1.;
+    float4 z1=float4(hash(i),hash(i+e),hash(i+e.yxz),hash(i+e+e.yxz));
+    float4 n=lerp(z0,z1,f.z);
+    float2 k=lerp(n.xz,n.yw,f.x);
+    return lerp(k.x,k.y,f.y);
+ }
+};
+Field F;
+// Volume dimensions in cm. Frame and Spread come from LS_Rite.
+float t=Clock*Speed+Frame;
+float sec=(t-2.7)/.88+43.25;
+float3 ray=-normalize(Ray);
+float3 pos=Hit-Origin;
+// Inside the proxy, trace from the eye to the first opaque surface or the exit face.
+float3 eye=pos-Parameters.WorldPosition_CamRelative.xyz;
+bool interior=all(abs(eye)<float3(690.,690.,280.));
+if((Parameters.TwoSidedSign<0.)!=interior)return 0.;
+float sceneRange=DepthMask*2000.;
+if(interior){
+ pos=eye;
+ sceneRange=CalcSceneDepth(SvPositionToBufferUV(Parameters.SvPosition));
+}
+float3 farT=(sign(ray)*float3(690.,690.,280.)-pos)/(ray+1.e-7);
+float dist=min(min(farT.x,farT.y),min(farT.z,sceneRange/max(.5,abs(dot(ray,View.ViewForward)))));
+if(dist<=0.)return 0.;
+float2 X=float2(.952129,.305695);
+float2 Y=float2(-X.y,X.x);
+float3 base=float3(dot(pos.xy,X),dot(pos.xy,Y),pos.z+193.);
+float3 stepRay=float3(dot(ray.xy,X),dot(ray.xy,Y),ray.z);
+
+// 24 fps. F774 is the cut to the rear view. Keep motion independent of render frame rate.
+float shot=(sec-10.)*24.;
+float draw=smoothstep(774.,914.,shot);
+float recoil=smoothstep(916.,924.,shot);
+float fan=smoothstep(918.,927.,shot);
+float open=saturate((shot-918.)/26.);
+float lift=smoothstep(926.,942.,shot);
+float front=smoothstep(936.,960.,shot);
+float inundate=smoothstep(949.,963.,shot);
+float cover=smoothstep(941.,956.,shot);
+float close=smoothstep(952.,964.,shot);
+float haze=smoothstep(909.,935.,shot)*(1.-smoothstep(947.,960.,shot));
+float glow=smoothstep(917.,929.,shot)*(1.-smoothstep(939.,954.,shot));
+float spread=176.+176.*saturate((Spread-.43)/.57)+22.*smoothstep(774.,805.,shot);
+float4 acc=0.;
+float startD=max(0.,(-233.-base.x)/(stepRay.x+.000001))*(1.-smoothstep(934.,951.,shot))*smoothstep(.8,.99,stepRay.x);
+startD=min(startD,dist*.94);
+float ds=(dist-startD)/182.;
+float rng=frac(52.982*frac(dot(floor(Parameters.SvPosition.xy),float2(.06711056,.00583715))));
+float age=sec-42.25;
+float extent=84.+225.*pow(open,.84);
+float k1=sin(5.5*age)+.65*cos(age*3.);
+[loop]
+for(int k=0;k<182;k++){
+ float3 v=base+stepRay*startD+stepRay*ds*(float(k)+.38+.26*rng);
+ float z=v.z-20.;
+ if(z < -21.-35.*cover || z>349.)continue;
+ float x=v.x,y=v.y;
+ float r=length(v.xy);
+ float2 d=v.xy/(.01+r);
+ float ab=abs(y);
+ float phi=atan2(y,z-3.);
+ float2 flarePlane=float2(y,z-11.);
+ float len=length(flarePlane);
+ float2 fanD=flarePlane/(.1+len);
+ float along=length(float2(x-5.,y));
+ float high=exp(-along*along*.00023);
+ float approach=smoothstep(106.,210.,-x)*smoothstep(935.,944.,shot);
+ // Two advection fields. The floor streams outwards and the upright sheets climb.
+ float floorW=1.-smoothstep(14.,66.,z);
+ float shoot=fan*(1.-approach)*smoothstep(25.,92.,len)*smoothstep(-105.,-37.,x);
+ float3 adv=float3(v.xy,z);
+ adv.xy-=d*(.16*r+floorW*11.*sin(r*.018-age*1.79))*(1.-approach);
+ adv.yz-=fanD*shoot*(.34*len+open*19.);
+ adv.z-=age*32.+front*44.+inundate*32.;
+ adv.x+=age*7.+approach*(35.+front*47.);
+ float3 q=adv*float3(.05,.061,.049);
+ q.xy*=.94;
+ float3 nearQ=float3((x+451.)*.031+2.11*age,y*.041,(z+183.)*.034-2.74*age);
+ nearQ.xy+=float2(.73*sin(y*.052+z*.047-.92*age),-.48*sin(z*.061-2.*age))+.19*age;
+ q=lerp(q,nearQ*(1.-.24*close),approach);
+ float w=F.noise(q*.59+1.7)-.5;
+ float u=F.noise(q*1.17+w*1.24+.55)-.5;
+ float3 warp=q+float3(u,w,u)*1.48+.93;
+ float n=F.noise(warp*2.43)-.5;
+ float fine=F.noise(warp*5.1+u*.67)-.5;
+ float2 uv=float2(adv.y*.011+adv.x*.008,adv.z*.010+adv.x*.003)+float2(w,u)*.13;
+ float3 e=sqrt(max(0.,Texture2DSampleLevel(Flow,FlowSampler,uv,0.).rgb))-.48;
+ float3 f=sqrt(max(0.,Texture2DSampleLevel(Flow,FlowSampler,uv*3.6+n*.082,0.).rgb))-.48;
+ float cloud=w*.47+u*.31+n*.159+fine*.085;
+ float knot=.33*u+.32*n+.22*fine+.19*e.r;
+ float turbulent=cloud+.41*knot;
+ float3 detailUV=float3(x*.093,(y+4.*u)*.094,z*.107-age*4.5);
+ float foamy=F.noise(detailUV+.52*warp+.53*n)-.5;
+ float brightFleck=pow(saturate(.23+foamy*1.48+.91*knot+.67*n+.43*fine),3.);
+ float cut=sin(.241*z+4.5*w-4.*age+.014*y+.51*n);
+ float ripple=exp(-abs(u+.83*foamy+.46*fine+.082*cut)*12.);
+ float wave=sin(r*.121-6.7*age+2.41*w+.91*n);
+ float rim=exp(-abs(r-spread*.82+wave*15.)*.035);
+ float skirt=length(float2(x+99.,y));
+ float hotFeet=exp(-abs(skirt-47.)*.054);
+ float skirtEdge=atan2(y,x+99.1);
+ float radialEdge=1.-smoothstep(spread-26.,spread+27.,r-64.*cloud-wave*11.);
+ // Detached lateral streams, broken at the altar edge; a low, asymmetric collar around the skirt.
+ float top=18.+7.*rim+5.*wave+3.*k1+7.*sin(y*.036+age*4.);
+ float ground=(top-z)/42.+turbulent*1.9-.13;
+ ground-=smoothstep(84.,173.,-x)*(1.-front)*1.49;
+ ground-=.55*smoothstep(32.,96.,-x)*(1.-smoothstep(35.,121.,ab));
+ float collar=.72-abs(skirt-47.-cloud*13.)*.063-z*.017+turbulent*2.+.22*sin(skirtEdge*5.1+z*.098-age*4.4);
+ collar-=smoothstep(110.,152.,-x)*.83;
+ float tongue=length(float2((x+12.)*.87,ab-(54.+15.*sin(3.2*age+sign(y)*1.13)+z*.091)));
+ float head=158.+35.*sin(age*3.1+sign(y)*1.73)+21.*cos(age*1.7+sign(y)*.41)-38.*smoothstep(779.,835.,shot)+17.*draw;
+ float side=.91-tongue*.022-z/max(55.,head)+turbulent*2.18;
+ float shaft=.84-along*.022-z/228.+turbulent*1.93-.23*sin(age*3.3);
+ shaft+=.14*(1.-smoothstep(774.,797.,shot))+.17*draw-.9*smoothstep(168.,224.,z);
+ side+=.215-.9*smoothstep(116.,184.,z);
+ float embers=.67-abs(skirt-43.)*.043-z*.019+2.13*turbulent+foamy*.36;
+ float body=max(max(max(ground,collar),max(side,shaft)),embers-.85*(1.-smoothstep(914.,931.,shot)));
+ float basal=smoothstep(-.12,.32,body+.16*foamy)*radialEdge*smoothstep(-10.,5.,z);
+ // Drive separate oblique plumes from behind the actor. Bright cores stay behind the silk.
+ float arc=phi+.031*sin(6.6*phi+age*1.42)+.153*u+.127*cloud+.031*n+.057*sin(.036*len+age*3.+.035*x);
+ float rayBand=pow(.5+.5*cos(17.*arc+1.*sin(4.3*arc)+1.7*n),2.6);
+ float spokes=pow(.5+.5*cos(39.*arc+3.1*sin(5.1*arc)+.93*fine),5.);
+ float bias=exp(-pow(abs(abs(arc)-1.06)*4.22,2.));
+ float core=exp(-pow(abs(arc+.145)*5.,2.));
+ float upJet=exp(-pow(abs(arc-.42)*5.1,2.));
+ float petal=extent*(.491+.308*bias+.42*core+.204*upJet+.142*rayBand+.067*spokes)+21.*lift*core;
+ float bound=(petal-len)/49.+turbulent*2.04-abs(x-4.-.061*y)*.022;
+ float margin=1.-smoothstep(1.31,1.49,abs(arc));
+ float fragment=(.46*rayBand+.28*spokes+1.65*turbulent)*smoothstep(46.,171.,len);
+ float plume=smoothstep(-.54,.29,bound+fragment-.25)*margin*recoil*smoothstep(24.,55.,z)*smoothstep(-101.,-34.,x);
+ plume*=1.-.86*smoothstep(946.,958.,shot)*smoothstep(101.,261.,len);
+ // Low pressure wave travels to the camera, breaking first at the two outer edges.
+ float nearX=-x;
+ float collarHeight=smoothstep(919.,938.,shot)*(1.-smoothstep(943.,955.,shot));
+ float sprays=1.-smoothstep(71.,113.,length(float2(1.19*(x+132.),y)));
+ float fogHeight=26.+83.*collarHeight+28.*cover;
+ float lint=smoothstep(-.34,.32,(fogHeight-z-13.)/52.+turbulent*2.55-.63)*sprays*collarHeight*smoothstep(6.,27.,z);
+ plume=max(plume,lint);
+ float height=15.+front*89.+inundate*118.+min(1.,ab*.009)*8.+exp(-ab*.016)*front*23.;
+ float cross=nearX-154.-front*91.-smoothstep(950.,963.,shot)*332.;
+ float sheet=(height-z+11.*sin(.062*y+2.*age)+67.*cloud+28.*knot)/51.-abs(cross)*.019;
+ float tidal=smoothstep(-.68,.34,sheet+turbulent*2.08-1.+front)*smoothstep(936.,950.,shot);
+ tidal*=smoothstep(77.,167.,nearX)*smoothstep(-21.-inundate*44.,-4.-inundate*43.,z)*(1.-smoothstep(277.,389.,ab));
+ float mist=exp(-length(float3((x+116.)*1.32,y,1.06*(z-101.)))*.0108);
+ float feet=exp(-length(float3((x+61.)*.84,y*.86,2.*(z-50.)))*.0103);
+ float a=1.-exp(-ds*(basal*.048+plume*.037+tidal*.044));
+ float ridge=exp(-abs(.72*n+.48*e.r+.18*f.g-.048)*18.);
+ float wet=pow(saturate(.39+1.37*u+.96*n+.63*f.r+.66*fine),2.7);
+ float vein=pow(saturate(.32+1.72*n+.61*e.g+.58*f.r-.48*w),3.1);
+ float fireLine=exp(-abs(u+.60*n-.043+.39*f.b)*19.);
+ float cell=smoothstep(-.078,.244,cloud+.21*n-.17*e.g);
+ float ink=saturate(.24+1.49*cloud+.62*knot+.33*e.r+.32*rim);
+ float heat=pow(ink,2.26)*(.047+1.35*vein+1.78*wet+.45*fireLine+.22*ridge);
+ float edge=saturate(.15+.78*cell+.68*n+.47*fine);
+ float bright=heat*(.57+.21*wave+.31*high+hotFeet*.54)*(.64+.88*edge)*(1.-.84*smoothstep(69.,178.,z));
+ bright+=fireLine*.38*vein+ridge*.29*wet;
+ float reveal=smoothstep(20.,115.,len);
+ float burst=(.18+.66*edge+.23*ridge+.76*wet+1.36*vein+.62*spokes);
+ burst*=(.35+rayBand*.76+spokes*.68)*(.88+2.43*glow)*(1.-.64*reveal+.13*bias);
+ burst*=1.-.42*smoothstep(.44,1.18,-arc)*smoothstep(63.,177.,len);
+ float thread=pow(saturate(.37+1.93*n+.64*e.r+1.21*fine),4.);
+ float hot=saturate(.21+1.26*cloud+.54*n+.11*fine);
+ float moving=pow(hot,2.)*(.12+2.58*vein+1.47*wet+.47*fireLine)+.14*thread;
+ moving*=lerp(2.9,1.35,close)*(.46+.81*edge);
+ moving+=1.68*pow(hot,1.65)*fireLine*wet;
+ moving*=1.-.91*close*exp(-abs(y+14.+22.*u+39.*w)*.02);
+ float3 coal=float3(.0037,.00038,.00074);
+ float ragged=saturate(.34+1.72*foamy+.92*n+.92*w+.35*fine);
+ float cracks=.55*ripple*brightFleck+pow(saturate(.31+u+1.25*foamy+.89*fine+.18*cut),4.);
+ bright*=.34+.91*ragged;
+ bright+=cracks*(1.01+.92*hotFeet)*saturate(.58+1.51*u+.4*wave)*(1.-.86*smoothstep(38.,108.,z));
+ bright*=1.-.46*smoothstep(20.,49.,z);
+ bright*=.41+.73*saturate(.46+1.36*w+u+.91*foamy);
+ bright+=.72*brightFleck*saturate(.29+1.5*n+cloud)*(1.-smoothstep(38.,123.,z));
+ float darkLimb=smoothstep(52.,164.,len)*saturate(.76-.46*sign(y)+.16*rayBand+.19*cut);
+ burst*=.68+.46*ragged;
+ burst*=1.-.49*darkLimb;
+ burst*=.22+1.16*smoothstep(16.,95.,z);
+ moving*=.08+.79*ragged;
+ moving+=cracks*(.6+cell*1.28)*(.45+.7*wet)*(.63+.91*smoothstep(954.,959.,shot));
+ moving+=close*.24*pow(saturate(w+.62+.61*u),3.)*(.39+.72*sin(y*.071+u+w)*sin(y*.071+u+w));
+ float3 flame=coal+float3(1.,.009,.0034)*bright;
+ flame+=float3(1.,.021,.007)*wet*edge*edge*ridge*1.21;
+ float3 spreading=float3(1.,.003,.013)*burst*(.39+1.21*ragged);
+ float hotBand=exp(-abs(arc-.92-.072*w+.19*n)*6.)+exp(-abs(arc+1.03+.16*foamy+.22*n)*9.);
+ float hotCloud=exp(-abs(arc)*1.25)*smoothstep(59.,101.,z);
+ float glimmer=(.083+1.65*brightFleck+.85*cracks+.72*thread)*(.54+edge);
+ spreading+=float3(1.,.002,.029)*(hotBand*.86+hotCloud*1.53)*glimmer*(1.-.7*darkLimb);
+ spreading+=float3(1.,.147,.103)*pow(saturate(.22+1.21*foamy+.94*fine+1.39*n),5.)*spokes*glow*4.1*smoothstep(21.,116.,z);
+ spreading+=float3(1.,.108,.071)*pow(thread,2.)*spokes*edge*glow*11.2*(1.-darkLimb)*smoothstep(28.,117.,z);
+ moving*=.138+.86*smoothstep(.15,.95,.32+w*1.48+1.47*u+.37*foamy);
+ moving*=1.-.98*close*exp(-abs(y+13.+28.*u+29.*w)*.019);
+ moving+=.42*close*pow(saturate(3.*u+.69*foamy+.4),2.)*smoothstep(16.,65.,ab);
+ float3 crest=coal+float3(1.,.011,.004)*moving+float3(.42,.012,.003)*fireLine*hot*thread;
+ float3 fire=lerp(flame,spreading,saturate(plume*1.44));
+ fire=lerp(fire,crest,saturate(1.56*tidal));
+ float hotAsh=exp(-abs(x+109.)*.035)*exp(-abs(z-112.)*.0117)*exp(-ab*.01);
+ float fog=mist*(.00039+.00063*draw+.00197*haze+.00136*glow)+feet*(.00027+.00019*draw);
+ fog+=.00072*hotFeet*exp(-abs(z-75.)*.015);
+ fog+=exp(-length(float3(x*.89,y,z-85.))*.012)*(.0049*glow+.0013*recoil)*(1.-cover);
+ fog*=smoothstep(-16.,14.,z)*(1.-smoothstep(236.,339.,z));
+ float shafts=spokes*exp(-abs(x)*.024)*exp(-len*.011)*recoil*margin*smoothstep(30.,70.,z)*(1.-front);
+ fog+=.034*shafts;
+ float scat=exp(-abs(x+162.)*.038)*smoothstep(15.,71.,z)*smoothstep(929.,945.,shot)*(1.-smoothstep(944.,955.,shot))*exp(-length(float2(y,z-104.))*.015);
+ fog+=scat*(.014+.035*cell+.058*brightFleck);
+ fog+=.0013*exp(-abs(z-55.)*.023-abs(x+107.)*.028)*(.34+.64*draw)*(1.-cover);
+ fog+=.00106*exp(-abs(cross)*.014)*front*(1.-.58*close);
+ float aureole=exp(-length(float3((x+129.)*1.43,.89*y,.85*(z-117.)))*.018);
+ fog+=aureole*(.00032*draw+.00177*recoil+.0111*lift)*(1.-.30*front);
+ fog+=exp(-length(float3((x+31.)*1.44,y,z-134.))*.012)*(.00082*draw+.00046);
+ fog+=.005*hotAsh*lift*(1.-cover);
+ fog+=.0022*cover*exp(-length(float3((x+336.),y*.26,(z-105.)*.59))*.009);
+ fog+=.00096*exp(-abs(x+255.)*.014)*saturate(glow+front)*(1.-.89*close);
+ acc.rgb+=(fire*a+fog*ds*float3(1.,.019,.008))*(1.-acc.a);
+ acc.a+=(a+(1.-a)*saturate(fog*ds*.41))*(1.-acc.a);
+ if(acc.a>.997)break;
+}
+// Glowing debris anchored to depth layers inside the same volume, with perspective and occlusion.
+[unroll]
+for(int j=0;j<6;j++){
+ float depth=-46.-float(j)*120.;
+ float hitD=(depth-base.x)/(stepRay.x+.00001);
+ if(hitD>0. && hitD<dist){
+  float3 q=base+hitD*stepRay;
+  float2 coord=q.yz*float2(.037,.027);
+  coord.y-=(age*.84+front*1.75)*(1.+.12*j);
+  coord.x+=.24*sin(coord.y*.89+1.68*age+j)+age*.19*(j-2.);
+  float2 ij=floor(coord);
+  float a1=F.hash(float3(ij,j+23.)),a2=F.hash(float3(ij,j+5.)),a3=F.hash(float3(ij,j+16.));
+  float2 c=frac(coord)-.22-.56*float2(a1,a2);
+  c.x+=sin(a1*21.)*c.y*.87;
+  float d=length(c*float2(.81,1.4));
+  float show=smoothstep(.73,.92,a2)*smoothstep(-22.,5.,q.z)*(1.-smoothstep(152.,278.,q.z));
+  float power=pow(.5+.5*cos(7.3*age+31.*a1),2.);
+  float size=.71+pow(a3,5.)*1.27;
+  float pin=exp(-d*186./size)*39.+.34*exp(-d*28./size);
+  float spark=show*pin*power*(.036+.084*fan+.62*front+1.55*close);
+  acc.rgb+=float3(1.,.665,.021)*spark;
+  acc.a+=saturate(spark)*(1.-acc.a);
+ }
+}
+return float4(acc.rgb/max(acc.a,.0001),acc.a);

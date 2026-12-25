@@ -1,0 +1,101 @@
+// ER glow (u2/post er_post.json 'glow'): GLOW source -> 7-level pyramid (x1.2 per level up, x0.38712 final) -> GLARE += S*glow.
+// v1 source: custom-stencil mask (Erdtree, stencil value GlowStencil) x scene HDR (ER units) x GlowGain, i.e. GlowW*E*T with the
+// emissive-dominated Erdtree HDR standing in for E*T (u2/erdtree: emissive is 70-78 % of the tree's colour).
+#include "/Engine/Private/Common.ush"
+#include "/Engine/Private/ScreenPass.ush"
+#include "/Engine/Private/DeferredShadingCommon.ush"
+
+Texture2D SceneColorTexture;
+SamplerState LinearSampler;
+SCREEN_PASS_TEXTURE_VIEWPORT(Input)
+float InvK;
+float GlowGain;
+int GlowStencil;
+float2 RenderToBuffer;	// scene-texture pixels per unit Input viewport UV
+int2 RenderViewMin;
+Texture2D SourceTexture;
+float2 SourceInvSize;
+Texture2D CoarseTexture;
+float2 CoarseInvSize;
+float UpScale;
+float FinalScale;
+Texture2D TransTexture;		// Glow v2: After Motion Blur translucency = ER glow proxies (pre-exposed UE units, alpha = transmittance)
+float4 TransUV;				// view uv -> TransTexture uv: uv * xy + zw
+Texture2D FogTTexture;		// LD-004 bGlowStencilFog: fog transmittance (ER: the fog composite multiplies the emissive RT by T); white = off
+float4 FogTUV;				// view uv -> FogTTexture uv: uv * xy + zw
+
+// half-res source: 2x2 box of mask*HDR (ER EmissiveToGlow: half res bilinear of rgb*a)
+void GlowSourcePS(float4 SvPosition : SV_POSITION, out float4 OutColor : SV_Target0)
+{
+	const float2 UV = (SvPosition.xy) * SourceInvSize;		// output (half) uv over the input viewport
+	float3 Acc = 0;
+	UNROLL for (int j = 0; j < 2; ++j)
+	{
+		UNROLL for (int i = 0; i < 2; ++i)
+		{
+			const float2 ViewUV = UV + (float2(i, j) - 0.5) * SourceInvSize * 0.5;
+			const float2 SceneUV = Input_UVViewportMin + ViewUV * Input_UVViewportSize;
+			const int2 StencilPos = RenderViewMin + int2(ViewUV * RenderToBuffer);
+			const uint Stencil = SceneTexturesStruct.CustomStencilTexture.Load(int3(StencilPos, 0)) STENCIL_COMPONENT_SWIZZLE;
+			const float CustomZ = SceneTexturesStruct.CustomDepthTexture.Load(int3(StencilPos, 0)).r;	// device Z, reversed
+			const float SceneZ = SceneTexturesStruct.SceneDepthTexture.Load(int3(StencilPos, 0)).r;
+			if (Stencil == (uint)GlowStencil && CustomZ >= SceneZ * 0.999)
+			{
+				Acc += SceneColorTexture.SampleLevel(LinearSampler, SceneUV, 0).rgb * View.OneOverPreExposure * InvK
+					* FogTTexture.SampleLevel(LinearSampler, ViewUV * FogTUV.xy + FogTUV.zw, 0).r;
+			}
+		}
+	}
+	OutColor = float4(Acc * 0.25 * GlowGain, 0);
+}
+
+// downsample: 13-tap (ER Sample13-like) box/tent at half resolution
+void DownPS(float4 SvPosition : SV_POSITION, out float4 OutColor : SV_Target0)
+{
+	const float2 UV = SvPosition.xy * 2.0 * SourceInvSize;	// output pixel centre in source uv (SourceInvSize = 1/source size; output is half)
+	const float2 T = SourceInvSize;
+	float3 C = SourceTexture.SampleLevel(LinearSampler, UV, 0).rgb * 0.125;
+	C += (SourceTexture.SampleLevel(LinearSampler, UV + T * float2(-1, -1), 0).rgb + SourceTexture.SampleLevel(LinearSampler, UV + T * float2(1, -1), 0).rgb
+		+ SourceTexture.SampleLevel(LinearSampler, UV + T * float2(-1, 1), 0).rgb + SourceTexture.SampleLevel(LinearSampler, UV + T * float2(1, 1), 0).rgb) * 0.125;
+	C += (SourceTexture.SampleLevel(LinearSampler, UV + T * float2(-2, 0), 0).rgb + SourceTexture.SampleLevel(LinearSampler, UV + T * float2(2, 0), 0).rgb
+		+ SourceTexture.SampleLevel(LinearSampler, UV + T * float2(0, -2), 0).rgb + SourceTexture.SampleLevel(LinearSampler, UV + T * float2(0, 2), 0).rgb) * 0.0625;
+	C += (SourceTexture.SampleLevel(LinearSampler, UV + T * float2(-2, -2), 0).rgb + SourceTexture.SampleLevel(LinearSampler, UV + T * float2(2, -2), 0).rgb
+		+ SourceTexture.SampleLevel(LinearSampler, UV + T * float2(-2, 2), 0).rgb + SourceTexture.SampleLevel(LinearSampler, UV + T * float2(2, 2), 0).rgb) * 0.03125;
+	OutColor = float4(C, 0);
+}
+
+// composite: acc_l = level_l + UpScale * up(acc_{l+1}); last level output also * FinalScale
+void UpPS(float4 SvPosition : SV_POSITION, out float4 OutColor : SV_Target0)
+{
+	const float2 UV = SvPosition.xy * SourceInvSize;
+	const float3 Fine = SourceTexture.SampleLevel(LinearSampler, UV, 0).rgb;
+	const float3 Coarse = CoarseTexture.SampleLevel(LinearSampler, UV, 0).rgb;
+	OutColor = float4((Fine + UpScale * Coarse) * FinalScale, 0);
+}
+
+// Glow v2 source (half res): 2x2 box of the glow-proxy emission (GlowW x E x K, pre-exposed) -> ER units (ER EmissiveToGlow)
+void GlowSourceTransPS(float4 SvPosition : SV_POSITION, out float4 OutColor : SV_Target0)
+{
+	const float2 UV = (SvPosition.xy) * SourceInvSize;
+	float3 Acc = 0;
+	UNROLL for (int j = 0; j < 2; ++j)
+	{
+		UNROLL for (int i = 0; i < 2; ++i)
+		{
+			const float2 ViewUV = UV + (float2(i, j) - 0.5) * SourceInvSize * 0.5;
+			Acc += TransTexture.SampleLevel(LinearSampler, ViewUV * TransUV.xy + TransUV.zw, 0).rgb
+				* FogTTexture.SampleLevel(LinearSampler, ViewUV * FogTUV.xy + FogTUV.zw, 0).r;
+		}
+	}
+	OutColor = float4(Acc * 0.25 * View.OneOverPreExposure * InvK * GlowGain, 0);
+}
+
+// scene colour without the glow proxies the engine composited after motion blur: (C - rgb) / a
+void UncompositePS(float4 SvPosition : SV_POSITION, out float4 OutColor : SV_Target0)
+{
+	const float2 SceneUV = SvPosition.xy * Input_ExtentInverse;
+	const float2 ViewUV = (SvPosition.xy - Input_ViewportMin) * Input_ViewportSizeInverse;
+	const float4 C = SceneColorTexture.SampleLevel(LinearSampler, SceneUV, 0);
+	const float4 T = TransTexture.SampleLevel(LinearSampler, ViewUV * TransUV.xy + TransUV.zw, 0);
+	OutColor = float4(max(C.rgb - T.rgb, 0) / max(T.a, 1e-3), C.a);
+}

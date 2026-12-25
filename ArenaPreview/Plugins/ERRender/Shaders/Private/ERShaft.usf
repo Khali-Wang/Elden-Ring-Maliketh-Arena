@@ -1,0 +1,95 @@
+// ER screen-space light shafts (LightShaft_DetectSkyDownSample -> LightShaft_SkyMaskBlur x ShaftBlurCount -> GLARE += shafts),
+// LD-004 bloom/README.md section 2. Output in exposed units (AddColor carries S^ExposureInfluenceRate), added by the tone mapper.
+// v1: radial mode only; the parallel mode (light 70..89 deg off the view axis) is not reproduced, the fade-out angles are.
+#include "/Engine/Private/Common.ush"
+#include "/Engine/Private/ScreenPass.ush"
+#include "/Engine/Private/DeferredShadingCommon.ush"
+
+Texture2D SceneColorTexture;
+SamplerState LinearSampler;
+SamplerState PointSampler;
+SCREEN_PASS_TEXTURE_VIEWPORT(Input)
+float InvK;
+Texture2D ExposureTexture;
+float3 ShaftDir;			// toward the light, UE world
+float MaskDepthCm;
+float SizeW;				// 1 / (1 - cos SizeAngle)
+float CenterPower;
+float3 AddColor;			// rgb x W (before S^rate)
+float ExposureRate;
+float3 MulColor;
+float ColorSaturate;
+float ColorThreshold;
+float FadeBegin;
+float FadeEnd;
+float2 TargetInvSize;
+Texture2D SourceTexture;
+float BlurZ;				// log2(ShaftBlurRange) / 8^k
+float BlurW;				// -ShaftBlurFallOff / 8^k
+
+static const float3 ERLuma = float3(0.29891, 0.58661, 0.11448);
+
+float2 LightUV(out float Fade)
+{
+	const float3 F = View.ViewForward;
+	const float A = acos(clamp(dot(ShaftDir, F), -1.0, 1.0));
+	Fade = 1 - saturate((A - FadeBegin) / (FadeEnd - FadeBegin));
+	const float4 C = mul(float4(View.TranslatedWorldCameraOrigin + ShaftDir * 1e7, 1), View.TranslatedWorldToClip);
+	if (C.w <= 0) { Fade = 0; return float2(0.5, 0.5); }
+	return C.xy / C.w * float2(0.5, -0.5) + 0.5;
+}
+
+void DetectPS(float4 SvPosition : SV_POSITION, out float4 OutColor : SV_Target0)
+{
+	const float2 UV = SvPosition.xy * TargetInvSize;		// over the input viewport
+	const float2 Q = 0.25 * TargetInvSize;
+	float Sky = 0;
+	float3 Col = 0;
+	UNROLL for (int j = 0; j < 2; ++j)
+	{
+		UNROLL for (int i = 0; i < 2; ++i)
+		{
+			const float2 V = UV + float2(i ? Q.x : -Q.x, j ? Q.y : -Q.y);
+			const float2 B = clamp(Input_UVViewportMin + V * Input_UVViewportSize, Input_UVViewportBilinearMin, Input_UVViewportBilinearMax);
+			// scene depth is at render resolution (before TSR), the input colour at output resolution: map the view uv separately,
+			// else below 100 % screen percentage the cleared depth outside the render rect reads as sky (light shafts through walls)
+			const float2 DUV = clamp((View.ViewRectMin.xy + V * View.ViewSizeAndInvSize.xy) * View.BufferSizeAndInvSize.zw,
+				(View.ViewRectMin.xy + 0.5) * View.BufferSizeAndInvSize.zw, (View.ViewRectMin.xy + View.ViewSizeAndInvSize.xy - 0.5) * View.BufferSizeAndInvSize.zw);
+			const float D = ConvertFromDeviceZ(SceneTexturesStruct.SceneDepthTexture.SampleLevel(PointSampler, DUV, 0).r);
+			const float W = D >= MaskDepthCm ? 0.25 : 0;
+			Sky += W;
+			Col += W * SceneColorTexture.SampleLevel(PointSampler, B, 0).rgb * View.OneOverPreExposure * InvK;
+		}
+	}
+	const float2 ScreenPos = (UV * 2 - 1) * float2(1, -1);
+	const float3 Ray = normalize(mul(float4(ScreenPos, 1, 1), View.ScreenToTranslatedWorld).xyz - View.TranslatedWorldCameraOrigin);
+	const float Ang = pow(saturate(1 - SizeW + SizeW * dot(ShaftDir, Ray)), CenterPower);
+	const float L = dot(Col, ERLuma);
+	const float Ex = max(0, L - ColorThreshold);
+	const float3 Th = Col * (Ex / (L + 1e-4));
+	const float3 Sc = Th + ColorSaturate * (Ex - Th);
+	const float S = ExposureTexture.Load(int3(0, 0, 0)).r;
+	float Fade;
+	LightUV(Fade);
+	const float3 O = (Sc * MulColor + AddColor * pow(max(S, 1e-4), ExposureRate) * Sky) * Ang * Fade;
+	OutColor = float4(any(isnan(O)) ? 0 : O, 1);
+}
+
+void BlurPS(float4 SvPosition : SV_POSITION, out float4 OutColor : SV_Target0)
+{
+	const float2 UV = SvPosition.xy * TargetInvSize;
+	float Fade;
+	const float2 C = LightUV(Fade);
+	float3 Sum = 0;
+	float Ws = 0;
+	UNROLL for (int i = 0; i < 8; ++i)
+	{
+		const float T = i * 0.125;
+		const float2 P = C + (UV - C) * exp2(-BlurZ * T);
+		const float W = exp2(BlurW * T);
+		const float3 V = all(P >= 0) && all(P <= 1) ? SourceTexture.SampleLevel(LinearSampler, P, 0).rgb : 0;
+		Sum += V * W;
+		Ws += W;
+	}
+	OutColor = float4(Sum / Ws, 1);
+}

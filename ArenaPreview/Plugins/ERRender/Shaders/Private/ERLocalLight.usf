@@ -1,0 +1,130 @@
+// ER local light (GXLightAcc_DPointLight1 / DSpotLight1 / TileBasedLighting), u1/lighting er_lighting_reference.point_light.
+// One scissored pass per light, additive: SceneColor += K*PreExposure*(Diffuse*albedo + Specular) [* 1/S for SFX lights].
+// Wrap w (ER RT1.z): MSM_SUBSURFACE materials carry it in Opacity = GBuffer CustomData.a (MT-L SP-001, 2026-10-07), else 0.
+// Distances in metres; UE axes (dot products are axis-invariant).
+#include "/Engine/Private/Common.ush"
+#include "/Engine/Private/DeferredShadingCommon.ush"
+#include "ERFoliage.ush"
+
+float3 LightPosTW;		// translated world, cm
+float InvR2;			// 1/m^2
+float Size;				// 1/m
+float3 DiffColor;
+float3 SpecColor;
+float2 Trans;
+int bSpot;
+float3 SpotAxis;
+float3 SpotRight;
+float3 SpotUp;
+float2 SpotScale;
+int bCompensated;
+float K;
+float SunGlossScale;
+int bUseSSAO;
+int bERSSAO;
+Texture2D ERSSAOTexture;
+Texture2D ExposureTexture;	// previous frame ER SceneLumScale (r)
+float FallbackS;
+int bHasExposure;
+int bShadow;
+Texture2D ShadowDepth;		// perspective scene depth (cm) from the light
+SamplerState ShadowSampler;
+float3 ShadowPosTW;			// capture position, translated world
+float3 ShadowF;
+float3 ShadowR;
+float3 ShadowU;
+float ShadowTanHalf;
+
+static const float PI_D = 3.1415901184082031;
+
+float VisSmithJoint(float NoL, float NoV, float A)
+{
+	return 0.5 / (NoV * (NoL * (1 - A) + A) + NoL * (NoV * (1 - A) + A) + 1e-8);
+}
+
+void MainPS(float4 SvPosition : SV_POSITION, out float4 OutColor : SV_Target0)
+{
+	const float2 BufferUV = SvPositionToBufferUV(SvPosition);
+	OutColor = 0;
+	// PF-003 R2: range and cone tests on scene depth first; the full GBuffer is fetched only for lit pixels (same result: every
+	// rejected pixel returned 0 before as well, and GetGBufferData's depth is CalcSceneDepth of the same UV)
+	const float SceneDepth = CalcSceneDepth(BufferUV);
+	if (SceneDepth > 1e8) { return; }
+
+	const float3 TW = mul(float4(SvPositionToScreenPosition(SvPosition).xy * SceneDepth, SceneDepth, 1), View.ScreenToTranslatedWorld).xyz;
+	const float3 Lv = (LightPosTW - TW) * 0.01;
+	const float D2 = dot(Lv, Lv);
+	const float Atten = saturate(1 - InvR2 * D2);
+	if (Atten <= 0) { return; }
+
+	float Cone = 1;
+	if (bSpot)
+	{
+		const float3 Dl = -Lv;	// light -> pixel (m)
+		const float W = dot(Dl, SpotAxis);
+		if (W <= 0) { return; }
+		const float2 UV = float2(dot(Dl, SpotRight) * SpotScale.x, dot(Dl, SpotUp) * SpotScale.y) / W;
+		Cone = saturate(1 - dot(UV, UV));
+		if (Cone <= 0) { return; }
+	}
+
+	FGBufferData GB = GetGBufferData(BufferUV, false);
+	if (GB.ShadingModelID == SHADINGMODELID_UNLIT) { return; }
+	const float D = sqrt(D2);
+	const float3 L = Lv / max(D, 1e-6);
+	const float3 N = normalize(GB.WorldNormal);
+	const float3 V = normalize(View.TranslatedWorldCameraOrigin - TW);
+
+	const float SSAO = (!bUseSSAO || ERIsFoliage(GB)) ? 1 : (bERSSAO ? ERSSAOTexture.Load(int3(SvPosition.xy, 0)).r : SceneTexturesStruct.ScreenSpaceAOTexture.SampleLevel(SceneTexturesStruct_ScreenSpaceAOTextureSampler, BufferUV, 0).r);
+	const float Occ = min(SSAO, GB.GBufferAO);
+	const float Wrap = GB.ShadingModelID == SHADINGMODELID_SUBSURFACE ? saturate(GB.CustomData.a) : 0;
+	const float X = Size * D;
+	const float Kk = 1.4 / (X + 1.4);
+	const float K2 = Kk * Kk;
+	const float NoL = dot(N, L);
+	float Lobe = max((1 - K2) * NoL + K2 + Square(1 - K2) * Wrap, 0) * Atten;
+	Lobe /= (2 * Square(1 - K2) * Wrap + 1) * (1 + 0.7 * X * X);
+	const float Tr = Trans.x * Square(max(dot(V, N) + 1, 0) * 0.5) * pow(saturate(dot(L, -V)), 32 * Trans.y);
+	const float3 Dcol = DiffColor * (1 + (0.3183098861837907 * Wrap / (Wrap + 1) * Tr));
+	const float3 Diffuse = Dcol * Lobe * Occ;
+
+	const float Gloss = saturate(Square((1 - GB.Roughness) / 0.95) / SunGlossScale);
+	const float R = 1 - sqrt(Gloss);
+	const float A0 = R * R;
+	const float C = sqrt(1.0 / (5 + 3.5 * X * X));
+	const float A = 1 - (1 - A0) * (1 - C);
+	const float3 H = normalize(V + L);
+	const float NoV = saturate(dot(N, V));
+	const float NoH = saturate(dot(N, H));
+	const float Ka2 = Square(Kk * A);
+	const float NoLs = saturate((1 - Ka2) * NoL + Ka2);
+	const float Vis = saturate(VisSmithJoint(NoLs, NoV, A) * NoLs);
+	const float Den = NoH * NoH * (A * A - 1) + 1;
+	const float LobeS = A * A * PI * Vis / (Den * Den * (PI_D + 0.7 * PI * X * X)) * Atten;
+	const float3 F0 = lerp(0.04, GB.BaseColor, GB.Metallic);
+	const float3 Specular = F0 * SpecColor * LobeS * Occ;
+
+	if (bShadow)
+	{
+		const float3 Dv = TW - ShadowPosTW;
+		const float Z = dot(Dv, ShadowF);
+		if (Z <= 0) { return; }
+		const float2 SUV = float2(0.5 + 0.5 * dot(Dv, ShadowR) / (Z * ShadowTanHalf), 0.5 - 0.5 * dot(Dv, ShadowU) / (Z * ShadowTanHalf));
+		const float Bias = 5.0 + 0.01 * Z;
+		float Vis = 0;
+		UNROLL for (int sy = 0; sy < 2; ++sy)
+		{
+			UNROLL for (int sx = 0; sx < 2; ++sx)
+			{
+				const float D = ShadowDepth.SampleLevel(ShadowSampler, SUV + (float2(sx, sy) - 0.5) / 1024.0, 0).r;
+				Vis += Z <= D + Bias ? 0.25 : 0;
+			}
+		}
+		Cone *= Vis;
+		if (Cone <= 0) { return; }
+	}
+	const float S = bHasExposure ? max(ExposureTexture.Load(int3(0, 0, 0)).r, 1e-3) : FallbackS;
+	const float Comp = bCompensated ? 1.0 / S : 1.0;
+	const float3 Albedo = GB.BaseColor * (1 - GB.Metallic);
+	OutColor = float4((Diffuse * Albedo + Specular) * Cone * Comp * K * View.PreExposure, 0);
+}
